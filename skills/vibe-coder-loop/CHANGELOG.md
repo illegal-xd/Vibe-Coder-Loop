@@ -4,6 +4,26 @@
 > 规则：技能文件正文禁止日期/版本备注；变更记录一律追加到本文件（格式 `## vX.Y — 标题`）。
 > 版本策略（用户指令）：**未提交 git 期间版本号保持不变**——同版本内可含多个批次，改动多少次都不迭代；提交后才递增下一版本。
 
+> **同版本追加（2026-12-11 架构调优：需求可执行 / 验证机器化 / 阶段契约 / 召回排序）**
+>
+> 触发：架构审查确认「治理最优、产出次优」——规则 3.9k 行中工程手艺约 240 行；6 类镜像造成漂移（R6-D1 即叙述层无校验）；最关键的失效是 **验证靠自报**（`validate_exit_checklist` 自述「不校验内容正确性」）。用户四条约束：① 审计阶段价值与重复劳动，不急于减阶段；② 验收标准只需「一种验证方式」，不强制测试；③ 不引入 DAG/Worktree/并行，先做可靠单任务闭环；④ 记忆不瘦身，改为提升召回准确性。
+>
+> | # | 项 | 处置 | 落点 |
+> |---|---|---|---|
+> | 1 | 阶段价值契约 | 15 阶段逐一声明「产物 / 消费者 / 跳过条件 / 重复归属」；`stage-audit` 机械判定无消费者、重复未归属、不可达 | `stage_contract.json` + `runtime/core/stages.py` + `docs/audits/stage-value-2026-12-11.md` |
+> | 2 | 重复劳动去重（D1–D6） | 召回归 S2、计划契约归 S7、指标提交归 S12、TASK 区归 Runtime；删除 S2「版本号一致性」「上下文感知路由」两项无消费者检查；S8 由 13 字段复述改为 3 行状态回显 | `engine/transition.md` + `engine/state-machine.md` |
+> | 3 | Requirement Card | 每条验收标准一种验证方式（test/command/inspection/demo/review/metric），**不强制测试代码**；`spec-check` 校验格式 + 证据覆盖（test 须含退出码、metric 须含数值） | `references/spec-card.md` + `runtime/core/spec.py` |
+> | 4 | 验证机器化 | `verify` 执行 `.vibe-kernel/verify.json` / `project:verify:<repo>` 画像；S9→S10 **自动执行**并落 `_verify` 证据（同 Loop 才有效）；声明画像即强制，失败 `VERIFY_FAILED` 不落盘 | `runtime/core/verify.py` + `references/verify-profile.md` + `state_machine.py` 门禁 |
+> | 5 | 召回准确性 | `recall` 混合排序：FTS + key/tag 词元 + 类型先验 + 时效 + 使用次数；`stale` 降权、分片默认排除；preflight `--recall` 附带候选 | `backup/recall.py` + `memory_tool.py recall` |
+> | 6 | 召回质量基准 | 黄金查询集测 recall@3 / MRR / stale 降权 / 分片排除（临时库，不依赖本机数据） | `tests/memory/test_recall_quality.py` |
+| 7 | Adapter 超时 | `vc_transition` 可能触发 S9 机器验证（跑测试/构建），CLI 超时 10s → 600s（`VIBE_BRIDGE_TRANSITION_TIMEOUT_MS` 可覆盖） | `.opencode/plugins/vibe-bridge.js` |
+>
+> **验证（E4）**：`python3 -m unittest discover -s tests -t .` → **442 tests OK**（新增 69：stage_contract 15 / spec 21 / verify 23 / recall 9 + 协议变体 1）；`test-runtime-core.sh` 8/8（新增 stage-audit 门禁）；`test-runtime-exec.sh` 7/7；`check-protocol` 83 项 ok；`stage-audit` 6 项 ok；`smoke-check` rc=0（3966 行）；端到端：spec-check 4 条标准通过 → S0→S9 → S9→S10 自动 verify（typecheck/test 均 exit 0）→ `_verify.ok=true` 落盘；画像改红后 `VERIFY_FAILED` 阻断。
+> **基线修复**：v1.24 提交把 kernel §7 改为「上限 **3 轮**」，协议解析器只认「最多执行 N 轮」→ 3 个测试红。解析器改为兼容加粗/措辞变体，并把无效替换的测试改为命中真实正文（防假绿）。
+> **预算**：3900→4050（实测 3966；新增 spec-card ≈75 + verify-profile ≈60 两篇 canonical 规则，同时删除 S2 两项与 TASK 复述）；单文件 320→330（transition 新增 4 条运行时码）。
+> **评审修复（fresh-context review）**：① **CRITICAL** S9→S10 可被手写 `{"ok":"false","checks":[{}]}` 绕过——门禁改为要求 `schema/project/loop/profile_source` + 逐 check `ok is True` 且 `exit_code==0`，`evidence_from_file` 同规则预校验；② spec 的 test 证据旧正则把 `failed, exit code 1` 当通过——改为解析退出码并拒绝失败语义；③ stages 同一阶段重复产物误报 duplicate-work——按阶段去重；④ recall 在无 `memory` 表时崩溃、fallback 伪造 `fts#N` 排名分、LIKE 未转义——改为返回空、去掉合成排名、`ESCAPE` + 侧写符转义。
+> **未做（按用户约束）**：不合并阶段、不引入 DAG/Worktree/并行、不瘦身记忆、不强制失败测试。**已知非回归**：`test-memory-layers.sh` 3 项失败在 clean HEAD 上同样复现（真实库 metadata 漂移），与本批无关。
+
 ## v1.24 — 归档注释版本号必须可溯源（虚构版本号复现修复）
 
 > 触发：jtkl 项目第三次出现「接续相邻标签自增版本号」（v401 → v403）。原 §4 只定义 `[v{版本号}]` 的**格式**与"版本号 = 本轮需求改动版本号"，未禁止自增、未要求来源核对，导致 Hard #9 的格式检查对"格式合法但内容虚构"完全放行。

@@ -49,7 +49,9 @@ Vibe-Coder-Loop/
 └── README.md
 ```
 
-> `skills/vibe-coder-loop/` 内部：`kernel.md` `engine/` `rules/` `policy/` `learning/` `profiles/` `references/`（协议分层）+ `scripts/smoke-check.sh`（S13 自检实例）+ `backup/`（记忆工具与**本机生成**的快照/脱敏规则集，均不入库）。
+> `skills/vibe-coder-loop/` 内部：`kernel.md` `engine/` `rules/` `policy/` `learning/` `profiles/` `references/`（协议分层）+ `stage_contract.json`（阶段价值契约，`runtime.core stage-audit` 校验）+ `scripts/smoke-check.sh`（S13 自检实例）+ `backup/`（记忆工具与**本机生成**的快照/脱敏规则集，均不入库）。
+>
+> 新增确定性入口（`python3 -m runtime.core`）：`spec-check`（Requirement Card：每条验收标准一种验证方式）、`verify`（执行项目验证画像并产出证据）、`stage-audit`（阶段产物/消费者/重复劳动审计）。
 
 ## 环境要求
 

@@ -68,6 +68,8 @@ import {
 const PLUGIN_DIR = path.dirname(fileURLToPath(import.meta.url));
 const PENDING_TTL_MS = 30 * 60 * 1000;
 const CLI_TIMEOUT_MS = 10000;
+// transition 可能触发 S9 的机器验证（跑测试/构建），不能用 10s 默认值
+const TRANSITION_TIMEOUT_MS = Number(process.env.VIBE_BRIDGE_TRANSITION_TIMEOUT_MS || 600000);
 const SNAPSHOT_FULL_TTL_MS = 5_000;
 const SNAPSHOT_POINTER_TTL_MS = 60_000;
 
@@ -199,7 +201,7 @@ function sanitizeError(error, directory = "") {
  * Exit code is NOT a gate: protocol rejections (2/3/4) still carry structured
  * JSON on stdout, and callers decide what a non-zero code means.
  */
-function spawnCli(modulePath, args) {
+function spawnCli(modulePath, args, timeoutMs = CLI_TIMEOUT_MS) {
   return new Promise((resolve) => {
     if (!RUNTIME_DIR) return resolve(null);
     let child;
@@ -207,7 +209,7 @@ function spawnCli(modulePath, args) {
       child = spawn(process.env.VIBE_KERNEL_PYTHON || "python3", ["-m", modulePath, ...args], {
         cwd: RUNTIME_DIR,
         stdio: ["ignore", "pipe", "pipe"],
-        timeout: CLI_TIMEOUT_MS,
+        timeout: timeoutMs,
       });
     } catch {
       return resolve(null);
@@ -227,8 +229,8 @@ function spawnCli(modulePath, args) {
 }
 
 /** JSON CLI call; null when unusable or stdout is not JSON (CLI truly unavailable). */
-async function core(args) {
-  const r = await spawnCli("runtime.core", args);
+async function core(args, timeoutMs = CLI_TIMEOUT_MS) {
+  const r = await spawnCli("runtime.core", args, timeoutMs);
   if (!r) return null;
   try {
     return JSON.parse(r.out);
@@ -884,7 +886,7 @@ export const VibeBridgePlugin = async (input) => {
           argv.push("--checklist", JSON.stringify(checklist));
           if (args.force) argv.push("--force");
           if (args.reason) argv.push("--reason", args.reason);
-          const rec = await core(argv);
+          const rec = await core(argv, TRANSITION_TIMEOUT_MS);
           if (!rec) {
             return toolResult({
               ok: false,

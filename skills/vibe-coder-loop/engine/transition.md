@@ -76,12 +76,10 @@ Hook 链路（审查 v3）：
 > **Level 0 轻量 S2 范围**：Level 0（Quick Loop）的 S2 仅执行第 1 项（Task→Memory Router 最小召回 Step 0-1）+ 消费清单记录；其余检查项（代码向检查）由 Level 1+ 执行。Level 0 与 S2 的职责边界见 `engine/complexity-gate.md`「Level 0 细分」（唯一事实源）。
 
 **出口条件**：
-- [ ] **Task→Memory Router 已执行（强制）**：S1 判定任务类型后，按 `learning/memory/retrieval.md`「任务类型 → 规则/经验路由表」执行对应**强制召回清单**（已知 key 用 `memory_get` 精确取值，不经 search；经验域用 `memory_search`，本环境无该工具时用 `python3 backup/memory_tool.py search "<关键词>" --limit 5`，均须最小充分——防 snippet 截断 + 保证必中）。**路由表唯一事实源 = `learning/memory/retrieval.md`「任务类型 → 规则/经验路由表」节**（`skill:learning/memory:query-router` 条目为其可执行副本），本文件不重复清单内容。**此项为状态机强制动作，不依赖 Agent 自发检索**
+- [ ] **Task→Memory Router 已执行（强制）**：S1 判定任务类型后，按 `learning/memory/retrieval.md`「任务类型 → 规则/经验路由表」执行对应**强制召回清单**（已知 key 用 `memory_get` 精确取值，不经 search；经验域用 `memory_search`，本环境无该工具时用 `python3 backup/memory_tool.py search "<关键词>" --limit 5`，均须最小充分——防 snippet 截断 + 保证必中）。**路由表唯一事实源 = `learning/memory/retrieval.md`「任务类型 → 规则/经验路由表」节**（`skill:learning/memory:query-router` 条目为其可执行副本），本文件不重复清单内容。**此项为状态机强制动作，不依赖 Agent 自发检索**；同一次检索同时给出上下文路由依据（memory / codegraph 路径），不另设独立检查项；候选排序可加跑 `backup/memory_tool.py recall "<任务描述>"`（命中域才 `memory_get`）
 - [ ] **规则召回证据已输出（可校验）**：列出本轮实际 `memory_get` 的 `rule:*` / `lesson:*` key；无命中写 `[Rule 命中: 无]` + 一句判定依据（须引用本轮任务类型；不得空写）。未输出或空写 → `[RULE_RECALL_MISSING]` 回退 S2（Level 0 同样适用）
-- [ ] 上下文感知路由已执行（memory / codegraph 路径按用户输入特征选择，清单外条目按需加载）
 - [ ] **验证画像已建立**：存在 `project:verify:<repo>` 条目或本轮新建（`<repo>` = `git rev-parse --show-toplevel` 的 basename）；输出 `[Verify: test=… lint=… typecheck=…]` 并标注命令副作用（是否写盘 / 默认 `--fix`）；无可执行命令须显式标 `[无验证命令]`（不得跳过本项）；未建而可用 → 回退 S2（回退语义同 `RULE_RECALL_MISSING`）
 - [ ] **影响面已输出**：`codegraph explore` 给出 `[Impact: N 文件 / M 调用方]` + 清单 + 「无测试覆盖」标注；索引新鲜度检查并入本项。CodeGraph 不可用 → 标注降级并改用 `grep` 直查调用方（不得跳过）
-- [ ] 版本号一致性检查已标注
 - [ ] Feedback Loop 注入已标注（`[Feedback 命中]` 或 `[无反馈注入]`）
 - [ ] **主动关联召回（按需，不取并集）**：仅当任务涉及跨项目复用时，按最相关的一类取 `memory_list(prefix="pattern:")` **或** `memory_list(prefix="principle:")`（Level 0/1 一律跳过）；命中已知模式再按需 `memory_get`；无此需求则跳过
 - [ ] **记忆关联摘要已输出（命中时）**：命中 pattern/principle/相似任务 → 输出「💡 记忆关联」块；未命中 → 省略该块
@@ -119,6 +117,7 @@ Hook 链路（审查 v3）：
 **出口条件**：
 - [ ] 需求复述（工程化表达，引用 Intent 目标三元组）
 - [ ] ≥1 个关键约束
+- [ ] **Requirement Card 已输出（Level 2+）**：每条验收标准必须带**一种**验证方式（`test` / `command` / `inspection` / `demo` / `review` / `metric`），**不要求每条都写测试代码**；卡格式与判定见 `references/spec-card.md`，机械校验 `python3 -m runtime.core spec-check --file <card>`（退出码 0）。Level 0/1 标「不适用」
 - [ ] **歧义处理已标注**：存在真实歧义 → 输出追问清单（按价值排序，优先 ≤5 条）；无真实歧义 → 标注 `[无歧义]`，直接进入 Design
 
 **判据（防「为追问而追问」）**：只有**答案会改变实现方案**的问题才算真实歧义。答案不影响方案的问题（命名偏好、文案措辞、可选增强项）→ 不追问，列入待决策清单或按项目惯例默认并标注 `[假设]`。
@@ -168,7 +167,7 @@ Hook 链路（审查 v3）：
 - [ ] 前置检查已完成并标注结果（含 Reflection 反馈检索 + 异步状态防御）
 - [ ] 代码中引用了 Plan 阶段的 Step 编号（Quick Loop Mode 跳过）
 - [ ] **计划漂移校验已执行**（Level 2+）：实际修改/新增文件 **⊆** S7「计划契约」声明的文件集（契约定义见 `rules/plan.md`「计划契约」）。超出 → 输出 `[PLAN_DRIFT] 超出契约: <文件列表>` + `[next] <补记偏离理由 或 回 S7 重规划>`，**记录后继续**（不阻断，但不得静默扩大改动面）。S7 出口未声明任何文件（空契约）→ `feed-exec` 返回 `plan_contract_missing=true`，本轮漂移不可判定，须在输出中标注而非当作「无漂移」。**Level 0/1 无 S7 → 标「不适用」**
-- [ ] **TASK 区可见性（压缩安全）**：**Level 2+** → 输出 📌 TASK 区全量字段（清单唯一事实源 = `engine/state-machine.md`「压缩后状态延续契约」表）；**Level 1** → 精简版（目标 + Level/Phase/Loop + 当前 Step + 下一步）；**Level 0** → `[Phase][Loop]` 标签即可。缺失 → 补输出后再进入 Test
+- [ ] **状态回显（压缩安全）**：输出 `[Phase][Loop][Level]` + 当前 Step + 下一步（3 行即可）；**完整 TASK 区由 Runtime 持有**，需要时执行 `python3 -m runtime.core snapshot-task-zone --cwd <root>`，不再要求每轮复述 13 字段（归属见 `stage_contract.json` D4）
 - [ ] 关键决策说明已输出
 - [ ] 若涉及不确定判断（3 类场景）→ Confidence + Evidence 已标注
 - [ ] Lesson 检索已执行并标注结果
@@ -189,8 +188,9 @@ Hook 链路（审查 v3）：
 - [ ] 测试已执行（subagent 派发 / 降级自测 / Quick Loop 自测）并返回报告
 - [ ] 报告引用了 Code 阶段的函数/类名
 - [ ] 报告含验证结论；涉及不确定判断时含 Confidence + Evidence
-- [ ] **验证口径**：验证命令引用 `project:verify:<repo>` 并附退出码（S2 未召回 → 回退补建，不建不得跑）；无 test 脚本时输出 `[无单测覆盖：<依据>]`，只能声明 lint/build 通过，**禁止"测试通过"**
-- [ ] **Metrics 记账**：`{cycle:N, test_passed, failure_type, degradation}` 记入内存清单（收尾出口一次提交，聚合由 Tool 承担）；**失败信号已记录**（仅真实失败）：`verification_failure` 写入 `signal:reflection:*`（参数见 S11「信号记录」）
+- [ ] **验证口径（机器执行，Agent 不自报）**：`core transition --verify` 执行 `project:verify:<repo>` 画像并把证据（命令 + 退出码 + 输出摘要 + 时间）写入 Checkpoint；单独 `core verify` 只输出证据、不写状态。Agent 只能引用该证据，**不得以自报 exit code 替代**。画像缺失 → 输出 `[无验证命令]`，只能声明 lint/build 通过，**禁止"测试通过"**；Level 1 至少一项可观察验证
+- [ ] **验收标准覆盖（Level 2+）**：Spec Card 的每条标准在 `verification_evidence` 中有对应项（`spec-check --file <card> --evidence <json>` 通过）；未覆盖项显式列出，不得静默通过
+- [ ] **Metrics 事件已记录**：`{cycle:N, test_passed, failure_type, degradation}` 记入本轮事件清单（**S12 统一提交**，S9 不落库）；**失败信号已记录**（仅真实失败）：`verification_failure` 写入 `signal:reflection:*`（参数见 S11「信号记录」）
 - [ ] **steering 队列检查**：若存在 steering 消息 → 注入后回到 S8 Code 继续（同一轮，不递增计数）
 - [ ] **Hard 项不豁免**：回退前判 Hard 违规（清单见 `safety.md` §3）→ 命中则**不得以"测试失败"名义修补**，改走 S10 情况 B（回 `S6[0]`），违规修复合并其中
 
@@ -217,7 +217,7 @@ Hook 链路（审查 v3）：
 **情况 C 后置**：Review 通过后、输出最终结果前，先执行 S11 Reflection 触发判定，再执行 S12 Memory Evolution。
 
 **S10出口操作**：
-- [ ] **Metrics 记账**：`{cycle:N, result:A/B/C, issue_count, structural, hard_violation}` 记入内存清单；**返工/纠正信号已记录**（仅真实事件）：情况 B → `high_cost_rework`；用户纠正 → `user_correction`（参数见 S11「信号记录」）
+- [ ] **Metrics 事件已记录**：`{cycle:N, result:A/B/C, issue_count, structural, hard_violation}` 记入本轮事件清单（**S12 统一提交**）；**返工/纠正信号已记录**（仅真实事件）：情况 B → `high_cost_rework`；用户纠正 → `user_correction`（参数见 S11「信号记录」）
 - [ ] **早期预警检查**（仅情况 C）：若本轮循环数 > avg_loops * 1.5 或失败类型占比 ≥15% → 触发早期 Reflection + 输出预警报告
 
 ## S11 Reflection → S12 Memory Evolution
@@ -309,6 +309,10 @@ Hook 链路（审查 v3）：
 | `[runtime] CHECKPOINT_SCHEMA_AHEAD` | `_schema` 高于支持版本 | 按新版协议手动恢复 | 否（只读） |
 | `[runtime] CHECKPOINT_WRITE_FAILED` | 写入/加锁失败 | 检查权限或磁盘后重试；可手动维护 | 否（降级） |
 | `[runtime] PROTOCOL_DRIFT` | 代码表与本文件机器可读块不一致 | 同步代码表或修正本文件 | 是（CI 门禁） |
+| `[runtime] STAGE_CONTRACT_DRIFT` | `stage_contract.json` 与阶段实际产出不一致（无消费者/重复未归属/不可达） | 修正契约或补齐阶段产出，再跑 `stage-audit` | 是（CI 门禁） |
+| `[runtime] SPEC_CARD_INVALID` | 验收标准缺验证方式/目标空泛/证据缺项 | 修正 Requirement Card 后重跑 `spec-check` | 否（修正后重试） |
+| `[runtime] VERIFY_FAILED` | S9→S10 缺少本轮机器验证证据，或验证命令失败 | 修复失败项后重跑 `transition --verify`；不得自报 | 是（不落盘） |
+| `[runtime] VERIFY_PROFILE_MISSING` | 请求 verify 但无画像可用 | 按 `references/verify-profile.md` 在项目根声明命令 | 否（补画像后重试） |
 | `[runtime] PHASE_TRANSITION_MISSING` | 连续多轮无 `vc_transition`（宿主适配层检测） | 若已出口则调用 `vc_transition` 并传 exit_checklist | 否（提醒） |
 | `[runtime] ENV_ERROR` | Exec 层：命令不存在 / Python 解释器不可用 / 环境不可用 | 修正命令/PATH 后重试（不消耗 Loop） | 否 |
 | `[runtime] TIMEOUT` | Exec 层：命令超时，整进程树已终止 | 缩小范围或提高 timeout 后重试（不消耗 Loop） | 否 |

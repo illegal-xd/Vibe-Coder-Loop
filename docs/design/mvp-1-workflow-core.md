@@ -267,7 +267,7 @@ SAFE_MODE_OBSERVED = {
 | 类别 | 键 | 归属 | 规则 |
 |---|---|---|---|
 | **语义字段（13）** | 见上表 | Skill 协议 | 名字/语义不得由 Core 改动；缺失 → 容错填充 |
-| **保留扩展键** | `_schema`, `_rev`, `_project_id`, `_resume_from` | Core | 前缀 `_`，**不计入 13 字段校验**，Skill 侧忽略即可 |
+| **保留扩展键** | `_schema`, `_rev`, `_project_id`, `_resume_from`, `_verify` | Core | 前缀 `_`，**不计入 13 字段校验**，Skill 侧忽略即可；`_verify` = 机器验证证据（S9→S10 门禁） |
 | **保留扩展子键** | `review.failure_state` | Core | 归入既有 `review` 字段的子键，不进顶层，**不改 13 字段数** |
 
 **向后兼容规则**（三条，写死在 loader 里）：

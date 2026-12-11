@@ -62,19 +62,19 @@ skill-maintenance > debugging > planning > refactoring > review > coding
 | 时机 | 必读文件 | 说明 |
 |---|---|---|
 | **任何阶段开始前** | `kernel.md` | R0 核心原则，每次循环必读 |
-| **元数据契约** | `manifest.yaml` | 版本/依赖/复杂度/优先级/成本元数据（机器可读，不按阶段加载；与 engine/ 流程文件冲突时以 engine/ 为准） |
-| **运行时 Tool**（确定性执行） | `backup/memory_tool.py` | 加载计划 `preflight` / 结果外置 `artifact` / 消费回写 `touch` / 指标聚合 `metrics` / 快照 `backup`·`verify`·`list`。**Agent 不手写数值聚合**（覆盖边界见 `learning/skill-metrics.md`）；不可用时按各协议「降级」条款手工执行（Skill 只声明何时调用 + 失败怎么办） |
+| **元数据契约** | `manifest.yaml` + `stage_contract.json` | 版本/依赖/复杂度/优先级/成本元数据；`stage_contract.json` = 阶段价值契约（每阶段产物/消费者/重复劳动归属），`python3 -m runtime.core stage-audit` 校验 |
+| **运行时 Tool**（确定性执行） | `backup/memory_tool.py` + `runtime/core`（`spec-check` / `verify` / `stage-audit`） | 加载计划 `preflight`（`--recall` 附带混合召回）/ 结果外置 `artifact` / 消费回写 `touch` / 指标聚合 `metrics` / 召回排序 `recall`。**Agent 不手写数值聚合**；不可用时按各协议「降级」条款手工执行 |
 | **Adapter（MVP-3，OpenCode 宿主）** | `.opencode/plugins/vibe-bridge.js` | 桥接 runtime.core/exec 到宿主：暴露 `vc_transition`（阶段出口机械落盘，**每次 `>>> 进入 X` 必须先调**；需 `stage` + 非空 `referenced_outputs` + 非空 `checked_items`，**S4 出口必传 `level`**）+ `vc_state`（只读快照）工具；Hook 自动 `feed-exec`（仅默认 `bash`/`task`，退出码优先取宿主 metadata、只读命令不判失败）/ `snapshot-task-zone`（压缩注入）/ `load-checkpoint`（会话恢复）。CLI 不可用 → `BRIDGE_CLI_UNAVAILABLE` 降级 Phase 0（不阻断）。详见 `engine/transition.md`「与 Adapter 的桥接」 |
 | **S1 Intent** | `engine/state-machine.md` S1 + `engine/transition.md` S1→S2 + `rules/intent.md` | 目标三元组+任务分类+冲突预检 |
 | **S2 Preflight**（**入口第一步**） | `backup/memory_tool.py preflight --level <L> --task <T>`（**一次调用替代 N 次导航读取**，输出加载清单 + **按阶段裁剪的命中节 + 实测行号** + 成本对比 + 记忆候选；行号与节归属均运行时扫描 → 零漂移） | 取得**清单 + 命中节**后，按下「读取粒度」决定读哪些区间；阶段集可用 `--stage` 收窄 |
 | **S2 Preflight** | `engine/state-machine.md` S2 + `engine/transition.md` S2 出口检查（**第 1 项：Task→Memory Router 强制清单**） + `learning/memory/retrieval.md`「任务类型 → 规则/经验路由表」（Level 0 轻量 S2 最小召回；协议全量导航见 `learning/memory.md`） | 环境检查+**Task→Memory Router 最小充分召回**+消费清单记录+Feedback 注入+主动关联召回（按需，不取并集，Level 2+） |
 | **S3 Decision** | `policy/safety.md` + `engine/transition.md` S3→S4 + `rules/intent.md` Decision 章节 | 冲突仲裁+Conflict Card；涉及规则层级冲突时另读 `policy/priority.md` |
 | **S4 Router** | `engine/complexity-gate.md` + `engine/router.md` + `engine/transition.md` S4 出口（运行时状态初始化） | Complexity Gate 分级 + Loop Depth → Quick/Standard/Full Loop 选择；**E 类（Investigation）任务另读 `engine/router.md` Investigation 分支** |
-| **S5 Clarify** | `engine/transition.md` S5→S6 | 需求澄清 |
+| **S5 Clarify** | `engine/transition.md` S5→S6 + `references/spec-card.md`（Level 2+） | 需求澄清 + **Requirement Card**（每条验收标准一种验证方式，不强制测试代码）；`python3 -m runtime.core spec-check --file <card>` 校验 |
 | **S6 Design** | `engine/transition.md` S6→S7 + `rules/design.md` | 高层设计+状态矩阵+先验证再假设+多页面镜像 |
 | **S7 Plan** | `engine/transition.md` S7→S8 + `rules/plan.md`；**有编排决策为多 subagent/混合时另读 `rules/orchestration.md`**；**发现能力缺口时才读 `engine/skill-routing.md`** | 实现计划（五要素 Step）+ 编排决策 + 角色映射 |
 | **S8 Code** | `engine/transition.md` S8→S9 + `rules/code.md` + `policy/safety.md` + `policy/lifecycle.md`；**出现能力缺口或需切换时读 `engine/skill-routing.md`**；**存在不确定判断时读 `policy/confidence.md`** | 编写代码+前置检查+安全约束+生命周期+（按需）Confidence/Evidence |
-| **S9 Test** | `engine/transition.md` S9→S10 + `rules/test.md` | 测试验证+Verifier 角色+task spec+降级条款 |
+| **S9 Test** | `engine/transition.md` S9→S10 + `rules/test.md` + `references/verify-profile.md` | 测试验证+Verifier 角色；**验证证据由 `core verify` 机器产生**（声明画像即强制），Agent 不自报 |
 | **S10 Review** | `engine/transition.md` S10→S11 + `rules/review.md` + `policy/safety.md` | 代码审查+Critic 角色+约束检查（Hard 短路 / Signal 计问题数）+情况 A/B/C 模板 |
 | **S11 Reflection** | 先按 `engine/transition.md` S11 信号门控判定（脚本 + 静态兜底；**门控在 engine**；未命中 → 跳过本阶段、**不加载** `learning/reflection.md`）；命中才读 `learning/reflection.md` | 经验反思+Reflection Card（含 Pattern Fingerprint） |
 | **S12 Memory Evolution** | `learning/memory/promotion.md` + `learning/memory/lifecycle.md`（回写契约 + 记忆效用反馈）+ `learning/evolution.md`（**门控**：仅 [2] 经验沉淀出现 Skill Patch Proposal 候选时才读，未出现跳过）+ `learning/skill-metrics.md`；**触发式协议命中才加读 `learning/memory/advanced.md`**（跨项目迁移 / Relevance / supersession / Consolidation / 失效传播 / 周期 Metrics 输出模板） | 执行内容见 `promotion.md`「S12 收尾（2 步）」（唯一事实源，此处不重述） |

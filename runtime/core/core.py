@@ -240,6 +240,8 @@ class WorkflowCore:
         level: int | None = None,
         plan_files: list[str] | None = None,
         vc_violation: str = "",
+        verify_evidence: Mapping[str, Any] | None = None,
+        verify_required: bool = False,
     ) -> TransitionResult:
         return _transition(
             self.store,
@@ -254,6 +256,8 @@ class WorkflowCore:
             plan_files=plan_files,
             vc_violation=vc_violation,
             loop_max_override=self.loop_max_override,
+            verify_evidence=verify_evidence,
+            verify_required=verify_required,
         )
 
     # 3 ------------------------------------------------------------------

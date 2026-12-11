@@ -92,10 +92,20 @@ class ProtocolConformanceTests(unittest.TestCase):
         self.assertTrue(any(d["kind"] == "label" for d in report.drifts))
 
     def test_kernel_loop_limit_drift_detected(self) -> None:
-        mutated = self.kernel.replace("最多执行 3 轮", "最多执行 5 轮")
+        # 事实源措辞为「上限 **3 轮**」；按真实正文替换，避免替换落空导致假绿。
+        mutated = self.kernel.replace("上限 **3 轮**", "上限 **5 轮**")
+        self.assertNotEqual(mutated, self.kernel)  # 替换必须命中，否则测试无意义
         report = self.check(kernel_text=mutated)
         self.assertFalse(report.ok)
         self.assertTrue(any(d["kind"] == "loop-max" for d in report.drifts))
+
+    def test_kernel_loop_limit_accepts_markdown_emphasis(self) -> None:
+        # 措辞/加粗变化不应把语义正确的正文判红（v1.24 正文即「上限 **3 轮**」）。
+        mutated = self.kernel.replace("上限 **3 轮**", "最多执行 3 轮").replace(
+            "**Quick Loop 上限 1 轮**", "Quick Loop（Level 0/1）上限 1 轮"
+        )
+        report = self.check(kernel_text=mutated)
+        self.assertTrue(report.ok, list(report.drifts) + list(report.unparsed))
 
     def test_complexity_drift_detected(self) -> None:
         mutated = self.manifest.replace(

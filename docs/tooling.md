@@ -13,13 +13,14 @@
 
 | 场景 | 入口 | 副作用 |
 |---|---|---|
-| 状态读取 / 阶段转换 / 恢复 / 失败指纹 | `python3 -m runtime.core <cmd> --cwd <project_root>` | `get-state` / `snapshot-task-zone` / `state check` / `check-protocol` 只读；`transition` / `feed-exec` / `repeat-check` 写 Checkpoint（delx-memory）；`load-checkpoint` 正常只读，检测到损坏会归档并清空主条目，`--import-legacy` 写库；`state gc` 默认执行（`--dry-run` 预览），`status=active` 时拒绝，删除超过保留期且未被 pinned 引用的 `.log` artifact |
+| 状态读取 / 阶段转换 / 恢复 / 失败指纹 | `python3 -m runtime.core <cmd> --cwd <project_root>` | `get-state` / `snapshot-task-zone` / `state check` / `check-protocol` / `stage-audit` / `spec-check` / `verify` 只读；`transition` / `feed-exec` / `repeat-check` 写 Checkpoint（delx-memory），`transition --verify` 额外执行画像命令；`load-checkpoint` 正常只读，检测到损坏会归档并清空主条目，`--import-legacy` 写库；`state gc` 默认执行（`--dry-run` 预览），`status=active` 时拒绝，删除超过保留期且未被 pinned 引用的 `.log` artifact |
+| 需求卡 / 验证画像 | `python3 -m runtime.core spec-check --file <card>` / `verify --cwd <root>` / `stage-audit` | `spec-check` 只读校验（每条验收标准一种验证方式）；`verify` 执行画像命令（副作用由命令决定），输出证据但不写状态；`stage-audit` 只读校验阶段价值契约 |
 | 受控命令执行 / 改动汇总 / 非 git 基线 | `python3 -m runtime.exec run\|diff\|baseline` | `run` 执行命令（副作用由被调用命令决定），超限且 `--externalize` 时写 artifact；`diff` 汇总改动，但非 git / 无提交 / `--base` 无效时**首次会创建基线快照**（写 `~/.vibe-loop/baseline/`）；`baseline` 显式建立/刷新同一基线（`VIBE_KERNEL_BASELINE_DIR` 可覆盖） |
 | 反思信号（P1-1） | `python3 scripts/memory/reflection_signals.py record\|evaluate\|list` | 仅 `record` 写 `signal:*`；`evaluate` / `list` 只读 |
 | 记忆效用观测（P1-2） | `python3 scripts/memory/memory_feedback.py record\|report\|verify` | 仅 `record` 写 `feedback:*`；`report` / `verify` 只读 |
 | Skill 草稿（P1-3） | `python3 scripts/memory/skill_draft.py scan\|generate` | `scan` 只读；`generate` **默认写** `reports/skill-drafts/`（gitignore），预览加 `--dry-run` |
 | 记忆运维 | `python3 scripts/memory/memops.py validate\|search\|repair\|split` | `validate` / `search` 只读；`repair` / `split` **默认 dry-run**，`--apply` 才写且自动备份 |
-| Skill 运行时（加载计划 / 回写 / 外置） | `python3 skills/vibe-coder-loop/backup/memory_tool.py preflight\|touch\|metrics\|artifact\|backup\|restore\|verify\|list\|check-keys\|export-rules` | `preflight` / `list` / `verify` / `check-keys` 只读；`touch` / `metrics` / `restore` 写库；`backup` / `export-rules` / `artifact put` 写文件；`artifact page` 读文件；`artifact release` **删除产物目录**（不可逆；Checkpoint 仍在引用的 ref 会失效）；`restore` / `export-rules` 支持 `--dry-run` |
+| Skill 运行时（加载计划 / 回写 / 外置 / 召回） | `python3 skills/vibe-coder-loop/backup/memory_tool.py preflight\|recall\|touch\|metrics\|artifact\|backup\|restore\|verify\|list\|check-keys\|export-rules` | `preflight` / `recall` / `list` / `verify` / `check-keys` 只读；`touch` / `metrics` / `restore` 写库；`backup` / `export-rules` / `artifact put` 写文件；`artifact page` 读文件；`artifact release` **删除产物目录**（不可逆；Checkpoint 仍在引用的 ref 会失效）；`restore` / `export-rules` 支持 `--dry-run` |
 | 记忆迁移 / 审计 / 蒸馏 | `python3 scripts/memory/{migrate,audit_memory,distill}.py` | `distill` / `audit_memory` 只读库（`--out-*` 写报告）；`migrate` 默认 dry-run，但仍会写冻结计划 `.plan-*.json` 到 `--backup-dir`；`--apply` 写库并备份；`--restore` 需 `--yes` |
 | 本地查看器（轨迹 / 记忆 / 用量） | `node tools/viewer/server.mjs [--port 8788] [--host 127.0.0.1] [--injection-dir <dir>] [--usage-dir <dir>] [--memory-db <file>] [--allow-remote] [--open timeline/memory/usage]` | 只读提示词注入归档（`VIBE_PROMPT_INJECTION_HOME`）、Token 用量归档（`VIBE_TOKEN_USAGE_HOME`）与 delx-memory SQLite（`DELX_MEMORY_DB` / `--memory-db`，`mode=ro`）；三视图共用一套 HTML / CSS / JS。每次 API 请求重新读取：`/api/injections`（单次最多 5000 条）、`/api/usage`、`/api/memory`；`/api/health` 汇总三个路径。唯一写操作是 `POST /api/clear` 按会话或全量清空注入归档（页面二次确认 + 自定义 header）。默认只监听回环，非回环需显式 `--allow-remote`；记忆视图需 Node.js 22.5+（`node:sqlite`），缺失时仅该视图降级为 `available:false` |
 | OpenCode 上下文裁剪（可选） | `.opencode/plugins/vibe-context-dedup.js`（宿主自动加载；测试用 `node --test tests/context-dedup/*.test.mjs`） | 改本次模型请求的 `output.messages`（Dedup: `state.output`；Error Purge: `state.error`），以及工具 hook 的工具描述 / read 输出 / `edit` 行区间（Slim Edit）；不写会话存储；日志写 `~/.vibe-loop/context-dedup/events.jsonl` 与 `~/.config/opencode/token-usage/token-usage-YYYY-MM-DD.jsonl` |
@@ -42,7 +43,7 @@
 
 | 入口 | 0 | 1 | 2 | 3 | 4 |
 |---|---|---|---|---|---|
-| `runtime.core` | 成功 | — | 参数错误 | `check-protocol` 不一致 | 运行时错误 / 降级 / fail-closed 拒绝 |
+| `runtime.core` | 成功 | — | 参数错误 | `check-protocol` / `stage-audit` / `spec-check` 不一致 | 运行时错误 / 降级 / fail-closed 拒绝（含 `verify` 失败） |
 | `runtime.exec` | 成功 | — | 参数错误 | — | 运行时错误 / 范围拒绝 / 计划漂移 |
 | `reflection_signals` | 已给出判定 | — | 参数错误 | 记忆库异常 | — |
 | `memory_feedback` | 成功（含空结果） | `verify` 发现错误 | 参数错误 | 记忆库异常 | — |

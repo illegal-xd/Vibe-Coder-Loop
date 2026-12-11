@@ -30,7 +30,7 @@ status: active
 
 ## 串行门控
 
-- ✅ 全部通过 → `>>> 进入 Review`（测试报告作为 Review 输入）
+- ✅ 全部通过 → `>>> 进入 Review`（**通过 = `core transition --verify` 的机器证据全绿**；Agent 自报不算）
 - ❌ 有失败 → **先保存 Lesson**（根因 + `success_correlation`，TTL 90 天，写 `lesson:{主题}`，输出 `📝 已记录经验教训`）→ `>>> 回退 Code [N+1]`；**不进 Review**
 - **例外（Hard 优先）**：本轮产出违反 Hard 项（清单 `policy/safety.md` §3）→ 不得以"测试失败"名义直接修补，改走 S10 情况 B
 - 同类 lesson ≥2 条同根因 → 标注 `⚠️ lesson 重复出现，可能触发 Reflection`
@@ -45,4 +45,4 @@ status: active
 
 ## 出口
 
-`engine/transition.md`「S9 Test → S10 Review / S8 Code[N+1]」（唯一事实源，含 Metrics 记账、steering、Hard 不豁免、验证命令来自 `project:verify:<repo>` 画像、无单测须标注）。
+`engine/transition.md`「S9 Test → S10 Review / S8 Code[N+1]」（唯一事实源，含 Metrics 事件、steering、Hard 不豁免、验证证据来自 `core verify` 与 `project:verify:<repo>` 画像、无画像须标注）。

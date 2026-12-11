@@ -42,6 +42,11 @@ import time
 import zlib
 from pathlib import Path
 
+try:  # 同目录模块；以包方式导入时退化为可选
+    from recall import recall as recall_entries
+except ImportError:  # pragma: no cover
+    recall_entries = None  # type: ignore[assignment]
+
 # 技能相关记忆的显式关联 key（前缀 skill:* 之外）
 # 注意：修改本列表必须同步 backup/README.md「备份范围」说明，并重新执行 backup
 SKILL_LINKED_KEYS = [
@@ -1251,7 +1256,45 @@ def cmd_search(args, db):
     if not hits:
         print("  （无命中；可放宽关键词，或 --include-fragments 含分片）")
     print()
+    recall_query = getattr(args, "recall", None)
+    if recall_query and recall_entries is not None:
+        hits = recall_entries(str(db), recall_query, limit=max(1, min(getattr(args, "recall_limit", 5), 20)))
+        print(f"【召回排序 · \"{recall_query}\"（混合信号；高分优先 memory_get）】")
+        if hits:
+            for index, hit in enumerate(hits, 1):
+                print(f"  {index}. {hit['key']}  score={hit['score']}  [{' '.join(hit['reasons'][:4])}]")
+        else:
+            print("  （无命中；放宽关键词或改用 memory_list(prefix=...)）")
+        print()
+
     print("【下一步】对实际消费的 key 执行: python3 backup/memory_tool.py touch <key>...")
+    return 0
+
+
+def cmd_recall(args, db):
+    """混合召回排序：FTS + key/tag + 类型/时效/使用；只回 key + 分数 + 理由。"""
+    if recall_entries is None:
+        print("[INVALID_ARGUMENT] recall.py 不可用（与 memory_tool.py 同目录）")
+        print("[next] 从 git 恢复 backup/recall.py 后重试")
+        return 3
+    types = [t.strip() for t in (args.types or "").split(",") if t.strip()] or None
+    hits = recall_entries(
+        str(db), args.query, limit=max(1, min(args.limit, 50)), types=types
+    )
+    if args.json:
+        print(json.dumps({"ok": True, "query": args.query, "hits": hits}, ensure_ascii=False))
+        return 0
+    print(f'🎯 召回排序: "{args.query}"（{len(hits)} 条；分数=内容+结构+类型+时效+使用）')
+    for index, hit in enumerate(hits, 1):
+        print(f"  {index}. {hit['key']}  score={hit['score']}")
+        if hit["title"]:
+            print(f"     {hit['title']}")
+        if hit["reasons"]:
+            print(f"     [{' '.join(hit['reasons'][:5])}]")
+    if not hits:
+        print("  （无命中；放宽关键词，或改用 memory_list(prefix=...)）")
+    print()
+    print("【下一步】对高分候选执行 memory_get 精确取值；命中域才读，不做全量拉取。")
     return 0
 
 
@@ -1924,6 +1967,17 @@ def cmd_preflight(args, db):
         print("  建议：[1] 用户确认后删除 [2] 重新激活（取消归档） [3] 继续保留（Agent 不自主删除）")
         print()
 
+    recall_query = getattr(args, "recall", None)
+    if recall_query and recall_entries is not None:
+        hits = recall_entries(str(db), recall_query, limit=max(1, min(getattr(args, "recall_limit", 5), 20)))
+        print(f"【召回排序 · \"{recall_query}\"（混合信号；高分优先 memory_get）】")
+        if hits:
+            for index, hit in enumerate(hits, 1):
+                print(f"  {index}. {hit['key']}  score={hit['score']}  [{' '.join(hit['reasons'][:4])}]")
+        else:
+            print("  （无命中；放宽关键词或改用 memory_list(prefix=...)）")
+        print()
+
     print("【下一步】对实际消费的 key 执行: python3 backup/memory_tool.py touch <key>...")
 
     return 3 if missing else 0
@@ -2371,10 +2425,23 @@ def main():
         "--include-fragments", action="store_true", dest="include_fragments",
         help="包含分片（key 含 # 或 tag=fragment）",
     )
+    p_recall = sub.add_parser(
+        "recall", help="混合召回排序（FTS + key/tag + 类型/时效/使用；只回 key+分数+理由）"
+    )
+    p_recall.add_argument("query", help="任务描述或关键词")
+    p_recall.add_argument("--limit", type=int, default=SEARCH_DEFAULT_LIMIT, help="最多条数（上限 50）")
+    p_recall.add_argument("--types", default=None, help="逗号分隔前缀过滤，如 rule,lesson,pattern")
+    p_recall.add_argument("--json", action="store_true", help="单行 JSON 输出")
     p_pre = sub.add_parser(
         "preflight", help="打印加载计划 + 成本 + 章节索引 + 记忆候选（一次调用替代 N 次导航读取）"
     )
     p_pre.add_argument("--level", default="2", help="Complexity Level（0 / 0-doc / 1 / 2 / 3 / 4）")
+    p_pre.add_argument(
+        "--recall",
+        default=None,
+        help="附带混合召回排序（任务描述文本）；只回 key+分数+理由",
+    )
+    p_pre.add_argument("--recall-limit", type=int, default=5, help="召回条数（上限 20）")
     p_pre.add_argument(
         "--stage",
         default=None,
@@ -2438,6 +2505,7 @@ def main():
         "metrics": cmd_metrics,
         "preflight": cmd_preflight,
         "search": cmd_search,
+        "recall": cmd_recall,
         "check-keys": cmd_check_keys,
     }
     return handlers[args.command](args, db)

@@ -206,9 +206,23 @@ def _parse_state_table_labels(text: str) -> dict[str, str]:
     return labels
 
 
+_EMPHASIS_RE = r"\*{0,2}"
+
+
 def _parse_kernel_loop_limits(text: str) -> dict[str, int | None]:
-    standard = re.search(r"最多执行\s*(\d+)\s*轮", text)
-    quick = re.search(r"Quick Loop（Level 0/1）上限\s*(\d+)\s*轮", text)
+    """解析 kernel.md §7 的两个上限。
+
+    兼容 Markdown 强调与措辞变体：``最多执行 3 轮`` / ``上限 **3 轮**`` /
+    ``Quick Loop 上限 1 轮`` / ``Quick Loop（Level 0/1）上限 1 轮``。
+    数字两侧允许 ``**``（加粗）与空白，避免「改措辞即漂移」把语义正确的正文判红。
+    """
+    standard = re.search(
+        rf"(?:最多执行|上限)\s*{_EMPHASIS_RE}\s*(\d+)\s*{_EMPHASIS_RE}\s*轮", text
+    )
+    quick = re.search(
+        rf"Quick Loop(?:\s*（[^）]*）)?\s*上限\s*{_EMPHASIS_RE}\s*(\d+)\s*{_EMPHASIS_RE}\s*轮",
+        text,
+    )
     return {
         "standard": int(standard.group(1)) if standard else None,
         "quick": int(quick.group(1)) if quick else None,

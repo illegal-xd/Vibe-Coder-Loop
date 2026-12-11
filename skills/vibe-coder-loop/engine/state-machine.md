@@ -159,14 +159,14 @@ S14 Safe Mode
 
 1. **状态不进 Memory**——HISTORY 区（会话过程细节 / 工具输出 / 中间推理）**不得**写入 delx-memory（受下「Memory ≠ Context」硬约束）；压缩的可逆性由 Runtime 的摘要与上下文重建承担，**不靠 Memory 兜底**（Memory 不是第二套 Context Manager）
 2. **经验才进 Memory**——HISTORY 中若含经 `learning/memory/promotion.md`「经验质量审计」判定具长期价值的经验（lesson/reflection/pattern），走 S11/S12 正常沉淀，与压缩动作**解耦**；TASK 区只承载「本轮待保存经验**摘要**」，**压缩路径上不调用 `memory_set`**（写入走 S11/S12 出口，授权为常驻授权——无需用户确认，见 `learning/memory/lifecycle.md`「记忆写入」）
-3. **TASK 区先可见**——在压缩可能发生时，先确保 📌 TASK 区**全量字段**在**当轮输出中显式可见**（不依赖历史对话回溯）；强制检查点 = `engine/transition.md` S8 出口（**Level 2+ 全量字段 / Level 1 精简版**；其余阶段以 `[Phase: x] [Loop: N]` 标签为最低可见性下限）；摘要卡的 `retrieve:` 键仅指向**已在 Memory 中的条目**，不为压缩新建记忆
+3. **TASK 区先可见**——TASK 区的**持有者 = Runtime Checkpoint**（不是每轮输出）；Agent 在 S8 出口只输出 3 行**状态回显**（`[Phase][Loop][Level]` + 当前 Step + 下一步），需要完整字段时执行 `python3 -m runtime.core snapshot-task-zone --cwd <root>`。其余阶段以 `[Phase: x] [Loop: N]` 标签为最低可见性下限；摘要卡的 `retrieve:` 键仅指向**已在 Memory 中的条目**，不为压缩新建记忆。**不再要求每轮复述 13 字段**（重复生产的归属见 `stage_contract.json` D4）
 
 **摘要卡格式**（Agent 固化/陈述当前 Workflow 状态的输出模板；**不是 Skill 的压缩触发动作**）：
 
 ```text
 🗜️ 上下文摘要卡
 ❄️ STATIC（Runtime 常驻）：kernel 规则 ｜ policy ｜ 当前阶段 rules
-📌 TASK（必须存活 · 13 项全出）：目标(含冲突预检标注) ｜ Level ｜ Phase ｜ Loop N ｜ Step 编号(含未完成 + 当前 Step 完成判据/验证方式) ｜ 验收标准 ｜ 关键决策(Confidence/Evidence) ｜ 待决策清单 ｜ 上一阶段输出指针(S2 环境结论 / S5 复述 / S6 模块划分) ｜ 上轮失败原因 + Review 判定 ｜ SAFE MODE 依据计数 ｜ 待注入队列 ｜ 本轮待保存经验摘要
+📌 TASK（Runtime 持有；需要时 `snapshot-task-zone` 输出）：目标(含冲突预检标注) ｜ Level ｜ Phase ｜ Loop N ｜ Step 编号(含未完成 + 当前 Step 完成判据/验证方式) ｜ 验收标准 ｜ 关键决策(Confidence/Evidence) ｜ 待决策清单 ｜ 上一阶段输出指针 ｜ 上轮失败原因 + Review 判定 ｜ SAFE MODE 依据计数 ｜ 待注入队列 ｜ 本轮待保存经验摘要
 🔥 ACTIVE（保留最近 1 轮）：<最近 Code 产出 / Test·Review 报告>
 🗄️ HISTORY（可压缩）：<日志 / 重复输出 / 被取代的中间推理>
 🔑 已有记忆：retrieve: <memory key>（可选；仅指向已存在条目）
@@ -208,6 +208,7 @@ S14 Safe Mode
 | `_rev` | 单调版本号，供并发写校验（乐观锁） | 按 `0` 处理 |
 | `_project_id` | 项目身份 = `sha256(realpath(project_root))` 前 16 位 | 不做归属校验 |
 | `_resume_from` | 仅 S14 期间写入：进入 Safe Mode 前的 `phase`，用户「继续」时据此恢复 | 缺失 → 只能经「停止/接受」走 S13，不能 RESUME |
+| `_verify` | 机器验证证据（`core verify` 产出：命令/退出码/摘要/Loop）；S9→S10 门禁按 `ok=true` + 同 Loop 判定 | 缺失 → 视为未验证；声明画像时 S9→S10 拒绝 |
 | `review.failure_state`（子键） | 连续失败计数与指纹（`last_fingerprint` / `consecutive_count` / `failure_loops` / `last_ok_at` / `round_started_at` / `history`），供 `NO_PROGRESS` 机械判定（`failure_loops` = 该指纹出现过的 Loop 集合，跨 ≥2 个即无进展） | 按空初始化 |
 
 **兼容规则（三条硬约束）**：① **未知键必须原样保留**——写入方不得丢弃不认识的键（防「Skill 先加字段、工具后升级」互相破坏）；② `_schema` 高于读取方支持版本 → 降级为「仅参考」，**只读不写**；③ 保留键缺失不构成损坏，按上表缺省处理。

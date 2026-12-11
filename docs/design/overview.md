@@ -248,7 +248,7 @@ Phase 4（未来）: Pi Adapter —— 复用 Core/Exec + 统一协议
 
 | 项 | 文件 | 已增补内容 |
 |---|---|---|
-| 保留键 + 位置 + 语法 | `engine/state-machine.md`「Workflow Checkpoint」 | 状态文件改 `<project_root>/.vibe-kernel/.state.md` + 解析顺序 + 隔离规则；保留键 `_schema`/`_rev`/`_project_id`/`_resume_from` + 保留子键 `review.failure_state`；未知键透传；YAML 子集语法与三层降级；原子写与 `expected_rev`；pending 三态核验 |
+| 保留键 + 位置 + 语法 | `engine/state-machine.md`「Workflow Checkpoint」 | 状态文件改 `<project_root>/.vibe-kernel/.state.md` + 解析顺序 + 隔离规则；保留键 `_schema`/`_rev`/`_project_id`/`_resume_from`/`_verify` + 保留子键 `review.failure_state`；未知键透传；YAML 子集语法与三层降级；原子写与 `expected_rev`；pending 三态核验 |
 | 机器可读转换块 | `engine/transition.md`「机器可读转移表」 | `<!-- vc:transitions v1 -->` 块（含 `(+1)`/`(loop=0)`/`(loop=1)`/`(resume)` 修饰符），供 `check-protocol` 逐边 + 修饰符比对 |
 | 运行时码登记 | `engine/transition.md`「VC 错误码族」 | 登记 12 个 `[runtime]` 扩展码，明确「不属于工作流判定、不改上表语义」 |
 | 模板 | `.state.template.md` | 新增 `_schema: 1`；注释说明项目本地路径、保留键、字符串引号纪律 |
