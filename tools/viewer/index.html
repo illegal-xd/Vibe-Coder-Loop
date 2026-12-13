@@ -9,7 +9,7 @@
 <title>Vibe Kernel · Token 用量</title>
 <link rel="stylesheet" href="css/base.css?v=20261123-11">
 <link rel="stylesheet" href="css/timeline.css?v=20261123-11">
-<link rel="stylesheet" href="css/usage.css?v=20261123-11">
+<link rel="stylesheet" href="css/usage.css?v=20261212-3">
 <link rel="stylesheet" href="css/memory.css?v=20261123-11">
 </head>
 <body>
@@ -273,7 +273,7 @@
 
     <!-- ============================================================ 用量 -->
     <section class="view is-active" id="view-usage" aria-hidden="false" aria-label="Token 用量">
-      <main class="page is-initial-loading" aria-labelledby="cardTitle">
+      <main class="page is-initial-loading" aria-busy="true" aria-labelledby="cardTitle">
         <header class="card-head">
           <div class="head-titles">
             <p class="eyebrow">Vibe Kernel</p>
@@ -289,6 +289,8 @@
             </div>
             <button type="button" class="chip-toggle" id="compareToggle" aria-pressed="false"
                     title="与上一个等长区间对比">对比上一区间</button>
+            <button type="button" class="chip-toggle" id="priceButton" aria-pressed="false"
+                    aria-expanded="false" title="设置模型单价，用于预估花费">价格</button>
             <div class="health-wrap">
               <button type="button" class="refresh health-btn" id="healthButton"
                       title="数据健康" aria-label="数据健康" aria-expanded="false">
@@ -309,7 +311,7 @@
           </div>
         </header>
 
-        <section class="metrics is-loading" id="metrics" aria-label="Token 指标">
+        <section class="metrics is-loading" id="metrics" aria-busy="true" aria-label="Token 指标">
           <div class="metric">
             <p class="metric-label">输入 Token</p>
             <p class="metric-value" id="mInput">—</p>
@@ -333,6 +335,31 @@
             <p class="metric-value" id="mRemoved">—</p>
             <p class="metric-note" id="mRemovedNote">估算值，不等于账单节省</p>
             <p class="metric-delta" id="mRemovedDelta" hidden></p>
+          </div>
+        </section>
+
+        <section class="metrics is-rhythm is-loading" id="rhythm" aria-busy="true"
+                 aria-label="工作节奏与花费">
+          <div class="metric">
+            <p class="metric-label">对话次数</p>
+            <p class="metric-value is-small" id="mSessions">—</p>
+            <p class="metric-note" id="mSessionsNote">独立会话数</p>
+          </div>
+          <div class="metric">
+            <p class="metric-label">最早开始</p>
+            <p class="metric-value is-small" id="mFirst">—</p>
+            <p class="metric-note" id="mFirstNote">当天首次请求</p>
+          </div>
+          <div class="metric">
+            <p class="metric-label">最晚结束</p>
+            <p class="metric-value is-small" id="mLast">—</p>
+            <p class="metric-note" id="mLastNote">当天最后一次请求</p>
+          </div>
+          <div class="metric">
+            <p class="metric-label">花费</p>
+            <p class="metric-value is-small" id="mCost">—</p>
+            <p class="metric-note" id="mCostNote">按价格设置估算</p>
+            <button type="button" class="metric-link" id="costSettings">调整价格</button>
           </div>
         </section>
 
@@ -368,6 +395,9 @@
             <span class="sk sk-card"></span>
             <span class="sk sk-card"></span>
             <span class="sk sk-card"></span>
+            <span class="sk sk-card"></span>
+            <span class="sk sk-card"></span>
+            <span class="sk sk-card"></span>
           </div>
           <p class="strategy-hint" id="strategyHint" hidden>该区间没有实际裁剪记录，策略贡献为 0。</p>
         </section>
@@ -387,8 +417,6 @@
               <span class="sk sk-row"></span>
               <span class="sk sk-row"></span>
               <span class="sk sk-row"></span>
-              <span class="sk sk-row"></span>
-              <span class="sk sk-row"></span>
             </div>
             <table class="bd-table">
               <thead>
@@ -399,6 +427,7 @@
                   <th scope="col" class="num">输出</th>
                   <th scope="col" class="num">缓存命中</th>
                   <th scope="col" class="num">裁剪</th>
+                  <th scope="col" class="num">花费</th>
                   <th scope="col" class="num">占输入</th>
                 </tr>
               </thead>
@@ -410,7 +439,7 @@
 
         <footer class="foot">
           <p class="footnote">
-            仅列出本区间产生候选或裁剪的策略，并按提示词区域分组：标「每请求」的是每次请求都会重复生效的前缀折扣（正面为每请求均值，占比按占输入计算），标「区间累计」的是事件型裁剪（占比在同组内计算），两组不共享分母。扫描 / 合格 / 候选 / 标记为每请求均值。贡献均为估算 token（字符加权），顶部另给出按缓存读 0.1× 折算的账单口径近似值；两者都不等于实际账单。点击卡片可翻转查看明细。
+            仅列出本区间产生候选或裁剪的策略，并按提示词区域分组：标「每请求」的是每次请求都会重复生效的前缀折扣（正面为每请求均值，占比按占输入计算），标「区间累计」的是事件型裁剪（占比在同组内计算），两组不共享分母。扫描 / 合格 / 候选 / 标记为每请求均值。贡献均为估算 token（字符加权），顶部另给出按缓存读 0.1× 折算的账单口径近似值；两者都不等于实际账单。点击卡片可翻转查看明细。「预估花费」按本地价格设置（元 / 百万 token，缓存命中单独计价）估算，不写回归档，也不等于实际账单。
           </p>
           <p class="snapshot" id="snapshot" aria-live="polite"></p>
         </footer>
@@ -420,6 +449,31 @@
 </div>
 
 <!-- ============================================================== 详情抽屉 -->
+<div class="price-backdrop" id="priceBackdrop" hidden></div>
+<aside class="price-panel" id="pricePanel" hidden role="dialog" aria-modal="false"
+       aria-labelledby="priceTitle">
+  <div class="price-head">
+    <div>
+      <p class="price-kicker">Price Book</p>
+      <h2 class="price-title" id="priceTitle">模型价格设置</h2>
+    </div>
+    <button type="button" class="price-close" id="priceClose" aria-label="关闭价格设置">×</button>
+  </div>
+  <p class="price-note">
+    单价为「元 / 百万 token」。按模型名包含匹配，可用逗号分隔多个别名（如 deepseek-flash）。
+    只保存在本机浏览器，不写回用量归档。
+  </p>
+  <div class="price-rows" id="priceRows"></div>
+  <div class="price-unpriced" id="priceUnpriced" hidden>
+    <p class="price-sub">本区间未定价模型</p>
+    <div class="price-chips" id="priceUnpricedChips"></div>
+  </div>
+  <div class="price-foot">
+    <button type="button" class="price-btn" id="priceAdd">添加模型</button>
+    <button type="button" class="price-btn is-ghost" id="priceReset">恢复默认</button>
+  </div>
+</aside>
+
 <aside class="detail-panel" id="detailPanel" hidden aria-label="事件详情">
   <div class="detail-head">
     <div>
@@ -483,7 +537,7 @@
 </div>
 
 <script src="js/timeline.js?v=20261123-11"></script>
-<script src="js/usage.js?v=20261123-11"></script>
+<script src="js/usage.js?v=20261212-3"></script>
 <script src="js/memory.js?v=20261123-11"></script>
 <script src="js/app.js?v=20261123-11"></script>
 </body>

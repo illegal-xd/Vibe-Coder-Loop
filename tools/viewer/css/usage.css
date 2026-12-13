@@ -1075,6 +1075,11 @@
   }
 }
 
+/* 第二组指标字号更小，闪光块同步收窄，避免骨架比真实数字宽一圈。 */
+.metrics.is-rhythm.is-loading .metric-value {
+  width: 56px;
+}
+
 /* ---------------- initial page skeleton ----------------
    The metric shimmer alone left the trend, the split table and the strategy
    grid blank until the first fetch resolved. These blocks occupy the same
@@ -1104,7 +1109,7 @@
 .page.is-initial-loading .sk-rows {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 2px;
   padding: 6px 0;
 }
 
@@ -1116,7 +1121,6 @@
 }
 
 .page.is-initial-loading .trend-svg,
-.page.is-initial-loading .trend-legend,
 .page.is-initial-loading .bd-table,
 .page.is-initial-loading .strategy-grid,
 .page.is-initial-loading .strategy-hint {
@@ -1129,15 +1133,50 @@
 }
 
 .sk-row {
-  height: 24px;
+  height: 34px;
 }
 
 .sk-card {
   height: 174px;
 }
 
+/* 时间区间 / 分区汇总这两行在首屏是空的，占位条让标题行高度先到位，
+   数据到达后文字替换不掉版。 */
+.page.is-initial-loading .subtitle,
+.page.is-initial-loading .section-total {
+  border-radius: 6px;
+  background: linear-gradient(
+    90deg,
+    rgba(120, 120, 128, 0.08) 25%,
+    rgba(120, 120, 128, 0.16) 37%,
+    rgba(120, 120, 128, 0.08) 63%
+  );
+  background-size: 400% 100%;
+  color: transparent;
+  animation: metric-skeleton 1.4s ease-in-out infinite;
+}
+
+.page.is-initial-loading .subtitle {
+  width: 208px;
+  height: 14px;
+}
+
+.page.is-initial-loading .section-total {
+  width: 132px;
+  height: 12px;
+  margin-left: auto;
+}
+
+@media (max-width: 640px) {
+  .page.is-initial-loading .subtitle {
+    width: 168px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .page.is-initial-loading .sk {
+  .page.is-initial-loading .sk,
+  .page.is-initial-loading .subtitle,
+  .page.is-initial-loading .section-total {
     animation: none;
   }
 }
@@ -1415,5 +1454,293 @@
   .bd-table th:nth-child(2),
   .bd-table td:nth-child(2) {
     display: none;
+  }
+}
+
+/* ---------------- rhythm metrics（对话次数 / 最早 / 最晚 / 花费） ---------------- */
+
+.metrics.is-rhythm {
+  margin: 14px 0 0;
+  padding: 16px 8px;
+}
+
+.metric-value.is-small {
+  font-size: 28px;
+}
+
+.metric-link {
+  margin: 6px 0 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.metric-link:hover {
+  text-decoration: underline;
+}
+
+@media (max-width: 640px) {
+  .metric-value.is-small {
+    font-size: 24px;
+  }
+}
+
+/* ---------------- 价格抽屉 ---------------- */
+
+.price-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 69;
+  background: rgba(16, 24, 40, 0.28);
+  animation: price-fade 0.16s ease-out;
+}
+
+@keyframes price-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+.price-panel {
+  position: fixed;
+  top: 0;
+  right: 0;
+  z-index: 70;
+  width: min(372px, 100vw);
+  height: 100dvh;
+  padding: 16px 18px 24px;
+  overflow: auto;
+  border-left: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: -10px 0 32px rgba(16, 24, 40, 0.14);
+  animation: price-slide 0.18s ease-out;
+}
+
+@keyframes price-slide {
+  from { transform: translateX(18px); opacity: 0.55; }
+  to { transform: translateX(0); opacity: 1; }
+}
+
+.price-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.price-kicker {
+  margin: 0;
+  color: var(--text-faint);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.price-title {
+  margin: 2px 0 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.price-close {
+  width: 24px;
+  height: 24px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.price-close:hover {
+  background: var(--panel-soft);
+  color: var(--text);
+}
+
+.price-note {
+  margin: 10px 0 12px;
+  color: var(--text-soft);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.price-empty {
+  margin: 0;
+  padding: 12px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius);
+  color: var(--text-soft);
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+
+.price-row {
+  margin-bottom: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel-soft);
+}
+
+.price-row-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.price-name {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+
+.price-name:focus-visible,
+.price-field input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.price-count {
+  color: var(--text-faint);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.price-del {
+  width: 22px;
+  height: 22px;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-faint);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.price-del:hover {
+  background: var(--red-soft);
+  color: var(--red);
+}
+
+.price-fields {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.price-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.price-field span {
+  color: var(--text-faint);
+  font-size: 10.5px;
+}
+
+.price-field input {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  padding: 0 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.price-unpriced {
+  margin-top: 14px;
+}
+
+.price-sub {
+  margin: 0 0 8px;
+  color: var(--text-faint);
+  font-size: 11px;
+}
+
+.price-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.price-chip {
+  max-width: 100%;
+  padding: 3px 9px;
+  overflow: hidden;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--panel-soft);
+  color: var(--text-soft);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.price-chip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.price-foot {
+  display: flex;
+  gap: 8px;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.price-btn {
+  padding: 6px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--panel-soft);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.price-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.price-btn.is-ghost {
+  background: transparent;
+  color: var(--text-soft);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .price-panel,
+  .price-backdrop {
+    animation: none;
   }
 }

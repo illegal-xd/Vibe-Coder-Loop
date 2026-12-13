@@ -101,6 +101,123 @@
     return list;
   }
 
+  /* ---------------------------------------------------------------- 模型价格
+     花费是本地估算：单价存在浏览器，不写回用量归档。记录里只有模型名，
+     所以价格簿按「模型名包含匹配」结算，多个别名用逗号分隔。 */
+
+  var PRICE_STORAGE_KEY = 'vibe.viewer.modelPrices.v1';
+
+  /* 默认只带 DeepSeek V4.1 Flash（本查看器常用模型）。单价参照 DeepSeek 官方
+     公开价目卡的量级（缓存未命中 / 缓存命中 / 输出，元/百万 token），只是参考
+     默认值，实际单价在抽屉里随时可改。 */
+  var DEFAULT_PRICES = [
+    {
+      id: 'deepseek-v4.1-flash',
+      match: 'deepseek-v4.1-flash, deepseek-flash',
+      input: 2,
+      cacheRead: 0.2,
+      output: 3
+    }
+  ];
+
+  /* 模型名归一：忽略大小写、连字符、点和空格，`v4.1-flash` 与 `v41flash`
+     视为同一个键，避免同一个模型因为命名风格不同而漏定价。 */
+  function normalizeModel(text) {
+    return String(text || '')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '');
+  }
+
+  function clonePrice(entry) {
+    return {
+      id: entry.id || entry.match || '',
+      match: entry.match || '',
+      input: Number(entry.input) || 0,
+      cacheRead: Number(entry.cacheRead) || 0,
+      output: Number(entry.output) || 0
+    };
+  }
+
+  function defaultPrices() {
+    return DEFAULT_PRICES.map(clonePrice);
+  }
+
+  /* 读回来的脏数据（负价 / 缺字段 / 空别名）一律修正或丢弃，页面不因
+     localStorage 里的旧结构崩掉。 */
+  function sanitizePrices(list) {
+    if (!Array.isArray(list)) return [];
+    var cleaned = [];
+    list.forEach(function (entry, index) {
+      if (!entry || typeof entry !== 'object') return;
+      var price = clonePrice(entry);
+      if (!price.match.trim()) return;
+      price.input = Math.max(0, price.input);
+      price.cacheRead = Math.max(0, price.cacheRead);
+      price.output = Math.max(0, price.output);
+      if (!price.id) price.id = 'price-' + index;
+      cleaned.push(price);
+    });
+    return cleaned;
+  }
+
+  function loadPrices() {
+    var raw;
+    var parsed;
+    try {
+      raw = global.localStorage ? global.localStorage.getItem(PRICE_STORAGE_KEY) : null;
+      if (raw) {
+        /* 空数组是有意的（用户删光了所有模型价格），只有解析失败才回到默认。 */
+        parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return sanitizePrices(parsed);
+      }
+    } catch (error) {
+      // 隐私模式或手工改坏的 JSON：退回默认价目。
+    }
+    return defaultPrices();
+  }
+
+  function savePrices(prices) {
+    try {
+      if (global.localStorage) {
+        global.localStorage.setItem(PRICE_STORAGE_KEY, JSON.stringify(prices));
+      }
+    } catch (error) {
+      // 写不进去就只在本次会话生效，不阻断页面。
+    }
+  }
+
+  function priceFor(model, prices) {
+    var key = normalizeModel(model);
+    var list = Array.isArray(prices) ? prices : [];
+    var index;
+    var slot;
+    var patterns;
+    var p;
+    var pattern;
+    if (!key) return null;
+    for (index = 0; index < list.length; index += 1) {
+      slot = list[index] || {};
+      patterns = String(slot.match || '').split(',');
+      for (p = 0; p < patterns.length; p += 1) {
+        pattern = normalizeModel(patterns[p]);
+        if (pattern && key.indexOf(pattern) !== -1) return slot;
+      }
+    }
+    return null;
+  }
+
+  /* 输入含缓存：缓存命中部分按 cacheRead 计价，其余按 input 计价。 */
+  function recordCost(row, price) {
+    if (!price || !row) return 0;
+    var input = row[1] || 0;
+    var cached = Math.min(row[3] || 0, input);
+    var uncached = Math.max(0, input - cached);
+    var output = row[2] || 0;
+    return (
+      (uncached * price.input + cached * price.cacheRead + output * price.output) / 1e6
+    );
+  }
+
   function boundsFor(mode, now) {
     var year = now.getFullYear();
     var month = now.getMonth();
@@ -164,9 +281,12 @@
     return buckets;
   }
 
-  function aggregate(data, mode, now, boundsOverride) {
+  function aggregate(data, mode, now, boundsOverride, prices) {
     var bounds = boundsOverride || boundsFor(mode, now);
     var strategies = resolveStrategies(data.strategies);
+    var book = Array.isArray(prices) ? prices : [];
+    // One price lookup per distinct model name, not per record.
+    var priceCache = {};
     var result = {
       from: bounds.from,
       to: bounds.to,
@@ -175,6 +295,14 @@
       output: 0,
       cached: 0,
       removed: 0,
+      // 对话次数 = 独立 session 数；最早/最晚一次请求定位当天工作时段。
+      sessions: {},
+      sessionCount: 0,
+      firstAt: 0,
+      lastAt: 0,
+      cost: 0,
+      unpricedRequests: 0,
+      unpricedModels: {},
       // Per-scope subtotals: a schema-side saving is not comparable to a
       // message-side one, so the card never charts them as one share.
       scopes: { messages: 0, tool_schema: 0, tool_result: 0, model_output: 0 },
@@ -197,6 +325,9 @@
 
     (data.records || []).forEach(function (record) {
       var timestamp = record[0];
+      var model;
+      var price;
+      var session;
       if (timestamp < bounds.from || timestamp >= bounds.to) return;
 
       result.rows.push(record);
@@ -205,6 +336,23 @@
       result.output += record[2] || 0;
       result.cached += record[3] || 0;
       result.removed += record[4] || 0;
+
+      model = typeof record[6] === 'string' ? record[6] : '';
+      if (!(model in priceCache)) priceCache[model] = priceFor(model, book);
+      price = priceCache[model];
+      if (price) {
+        result.cost += recordCost(record, price);
+      } else {
+        result.unpricedRequests += 1;
+        result.unpricedModels[model || '未知模型'] =
+          (result.unpricedModels[model || '未知模型'] || 0) + 1;
+      }
+
+      session = typeof record[7] === 'string' ? record[7] : '';
+      result.sessions[session] = true;
+      if (!result.firstAt || timestamp < result.firstAt) result.firstAt = timestamp;
+      if (timestamp > result.lastAt) result.lastAt = timestamp;
+
       result.strategies.forEach(function (strategy, index) {
         var row = record[5] && record[5][index];
         if (!row) return;
@@ -221,6 +369,7 @@
       });
     });
 
+    result.sessionCount = Object.keys(result.sessions).length;
     return result;
   }
 
@@ -245,15 +394,19 @@
   /* Group compact rows by model / session / project. The project label comes
      from the injection archive via the server; rows without one are kept as an
      explicit "未关联项目" bucket instead of being dropped. */
-  function dimensionRows(rows, dimension) {
+  function dimensionRows(rows, dimension, prices) {
     var groups = {};
     var order = [];
+    var book = Array.isArray(prices) ? prices : [];
+    var priceCache = {};
     (rows || []).forEach(function (row) {
       var key = dimension === 'model'
         ? (rowField(row, 6) || '未知模型')
         : dimension === 'session'
           ? (rowField(row, 7) || '未知会话')
           : (rowField(row, 8) || '未关联项目');
+      var model = rowField(row, 6);
+      var price;
       var group = groups[key];
       if (!group) {
         group = {
@@ -263,6 +416,8 @@
           output: 0,
           cached: 0,
           removed: 0,
+          cost: 0,
+          unpriced: 0,
           sessionId: ''
         };
         groups[key] = group;
@@ -273,6 +428,10 @@
       group.output += row[2] || 0;
       group.cached += row[3] || 0;
       group.removed += row[4] || 0;
+      if (!(model in priceCache)) priceCache[model] = priceFor(model, book);
+      price = priceCache[model];
+      if (price) group.cost += recordCost(row, price);
+      else group.unpriced += 1;
       if (!group.sessionId && rowField(row, 7)) group.sessionId = row[7];
     });
     return order
@@ -386,6 +545,29 @@
     );
   }
 
+  /* 花费金额：分位以下保留三位，避免小额区间的 ¥0.00 抹掉真实用量。 */
+  function formatMoney(value) {
+    if (!isFinite(value) || value < 0) return '—';
+    if (value === 0) return '¥0';
+    if (value >= 1000) return '¥' + Math.round(value).toLocaleString('en-US');
+    if (value >= 1) return '¥' + value.toFixed(2);
+    return '¥' + value.toFixed(3);
+  }
+
+  /* 最早/最晚工作时间的时分显示；跨天窗口另由调用方给出日期前缀。 */
+  function formatHour(ms) {
+    var date = new Date(ms);
+    return pad(date.getHours()) + ':' + pad(date.getMinutes());
+  }
+
+  function formatDateClock(ms) {
+    var date = new Date(ms);
+    return (
+      date.getMonth() + 1 + '-' + pad(date.getDate()) + ' ' +
+      pad(date.getHours()) + ':' + pad(date.getMinutes()) + ':' + pad(date.getSeconds())
+    );
+  }
+
   /**
    * Read the live payload from the unified server.
    * Never throws; returns a discriminated result so the caller can show a
@@ -425,11 +607,19 @@
     groupOf: groupOf,
     billWeighted: billWeighted,
     CACHE_READ_RATIO: CACHE_READ_RATIO,
+    normalizeModel: normalizeModel,
+    priceFor: priceFor,
+    recordCost: recordCost,
+    sanitizePrices: sanitizePrices,
+    defaultPrices: defaultPrices,
     formatCompact: formatCompact,
     formatPercent: formatPercent,
     formatAverage: formatAverage,
     formatTime: formatTime,
     formatClock: formatClock,
+    formatHour: formatHour,
+    formatDateClock: formatDateClock,
+    formatMoney: formatMoney,
     loadData: loadData
   };
 
@@ -446,12 +636,17 @@
   var inputNote = document.getElementById('mInputNote');
   var rateNote = document.getElementById('mRateNote');
   var removedNote = document.getElementById('mRemovedNote');
+  var sessionsNote = document.getElementById('mSessionsNote');
+  var firstNote = document.getElementById('mFirstNote');
+  var lastNote = document.getElementById('mLastNote');
+  var costNote = document.getElementById('mCostNote');
   var snapshot = document.getElementById('snapshot');
   var refreshButton = document.getElementById('refreshButton');
   var buttons = Array.prototype.slice.call(document.querySelectorAll('[data-range]'));
   var segmented = document.querySelector('.segmented');
   var thumb = segmented ? segmented.querySelector('.segmented-thumb') : null;
   var metricsEl = document.getElementById('metrics');
+  var rhythmEl = document.getElementById('rhythm');
   var trendSvg = document.getElementById('trendSvg');
   var trendTip = document.getElementById('trendTip');
   var trendEmpty = document.getElementById('trendEmpty');
@@ -468,6 +663,16 @@
   var compareToggle = document.getElementById('compareToggle');
   var healthButton = document.getElementById('healthButton');
   var healthPopover = document.getElementById('healthPopover');
+  var priceButton = document.getElementById('priceButton');
+  var pricePanel = document.getElementById('pricePanel');
+  var priceBackdrop = document.getElementById('priceBackdrop');
+  var priceClose = document.getElementById('priceClose');
+  var priceRows = document.getElementById('priceRows');
+  var priceUnpriced = document.getElementById('priceUnpriced');
+  var priceUnpricedChips = document.getElementById('priceUnpricedChips');
+  var priceAdd = document.getElementById('priceAdd');
+  var priceReset = document.getElementById('priceReset');
+  var costSettings = document.getElementById('costSettings');
 
   var SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -486,7 +691,11 @@
     focusBucket: null,
     trendTotals: [],
     renderSignature: null,
-    initialLoading: true
+    initialLoading: true,
+    // 本地价格簿：只在浏览器生效，改动后花费整体重算。
+    prices: loadPrices(),
+    priceRevision: 0,
+    lastResult: null
   };
 
   function svgEl(name, attrs) {
@@ -671,6 +880,21 @@
     return cell;
   }
 
+  /* 该行的预估花费；部分请求没有价格时加 * 并在 title 里说明口径。 */
+  function costCell(group) {
+    var cell = document.createElement('td');
+    cell.className = 'num';
+    if (!(group.cost > 0) && group.unpriced > 0) {
+      cell.textContent = '—';
+      cell.title = group.unpriced + ' 次请求未配置价格';
+      return cell;
+    }
+    cell.textContent = formatMoney(group.cost) + (group.unpriced > 0 ? '*' : '');
+    cell.title = '按本地价格设置估算' +
+      (group.unpriced > 0 ? '；另有 ' + group.unpriced + ' 次请求未配置价格，未计入' : '');
+    return cell;
+  }
+
   function buildBreakdownRow(group, totalInput) {
     var row = document.createElement('tr');
     var nameCell = document.createElement('td');
@@ -709,6 +933,7 @@
       numberCell(group.cached, group.input > 0 ? formatPercent(group.cached / group.input) : '—')
     );
     row.appendChild(numberCell(group.removed, formatCompact(group.removed)));
+    row.appendChild(costCell(group));
 
     shareCell = document.createElement('td');
     shareCell.className = 'num bd-share';
@@ -732,7 +957,7 @@
     var limit;
     var index;
     if (!breakdownRows) return;
-    groups = dimensionRows(result.rows, state.dimension);
+    groups = dimensionRows(result.rows, state.dimension, state.prices);
     breakdownRows.textContent = '';
     if (!groups.length) {
       if (breakdownEmpty) {
@@ -758,6 +983,205 @@
       } else {
         breakdownEmpty.hidden = true;
       }
+    }
+  }
+
+  /* ---------------- 价格抽屉 ---------------- */
+
+  var priceRenderTimer = 0;
+
+  /* 任何价格改动都会改变花费口径：先落盘，再防抖重算页面，
+     避免连打数字时每个按键都重建整张卡。 */
+  function commitPrices() {
+    savePrices(state.prices);
+    state.priceRevision += 1;
+    if (priceRenderTimer) global.clearTimeout(priceRenderTimer);
+    priceRenderTimer = global.setTimeout(function () {
+      priceRenderTimer = 0;
+      render();
+    }, 180);
+  }
+
+  function countMatches(entry, result) {
+    if (!result || !entry) return 0;
+    return (result.rows || []).reduce(function (total, row) {
+      return total + (priceFor(rowField(row, 6), [entry]) ? 1 : 0);
+    }, 0);
+  }
+
+  function priceInput(label, value, index, field) {
+    var wrap = document.createElement('label');
+    var text = document.createElement('span');
+    var input = document.createElement('input');
+    wrap.className = 'price-field';
+    text.textContent = label;
+    input.type = 'number';
+    input.min = '0';
+    input.step = '0.01';
+    input.inputMode = 'decimal';
+    input.value = String(value);
+    input.setAttribute('aria-label', label + '单价（元 / 百万 token）');
+    input.addEventListener('input', function () {
+      var next = Number(input.value);
+      state.prices[index][field] = isFinite(next) && next >= 0 ? next : 0;
+      commitPrices();
+    });
+    wrap.appendChild(text);
+    wrap.appendChild(input);
+    return wrap;
+  }
+
+  function buildPriceRow(entry, index) {
+    var row = document.createElement('div');
+    var head = document.createElement('div');
+    var name = document.createElement('input');
+    var count = document.createElement('span');
+    var remove = document.createElement('button');
+    var fields = document.createElement('div');
+
+    row.className = 'price-row';
+    head.className = 'price-row-head';
+
+    name.type = 'text';
+    name.className = 'price-name';
+    name.value = entry.match;
+    name.placeholder = '模型名，逗号分隔别名';
+    name.setAttribute('aria-label', '模型名（逗号分隔多个别名）');
+    name.addEventListener('input', function () {
+      state.prices[index].match = name.value;
+      commitPrices();
+      updatePriceCounts();
+    });
+
+    count.className = 'price-count';
+    count.setAttribute('data-index', String(index));
+
+    remove.type = 'button';
+    remove.className = 'price-del';
+    remove.textContent = '×';
+    remove.title = '删除该价格';
+    remove.setAttribute('aria-label', '删除该价格');
+    remove.addEventListener('click', function () {
+      state.prices.splice(index, 1);
+      savePrices(state.prices);
+      state.priceRevision += 1;
+      renderPriceRows();
+      renderPriceUnpriced();
+      render();
+    });
+
+    head.appendChild(name);
+    head.appendChild(count);
+    head.appendChild(remove);
+    row.appendChild(head);
+
+    fields.className = 'price-fields';
+    fields.appendChild(priceInput('输入未命中', entry.input, index, 'input'));
+    fields.appendChild(priceInput('缓存命中', entry.cacheRead, index, 'cacheRead'));
+    fields.appendChild(priceInput('输出', entry.output, index, 'output'));
+    row.appendChild(fields);
+    return row;
+  }
+
+  function renderPriceRows() {
+    var empty;
+    if (!priceRows) return;
+    priceRows.textContent = '';
+    if (!state.prices.length) {
+      empty = document.createElement('p');
+      empty.className = 'price-empty';
+      empty.textContent = '还没有价格条目。点「添加模型」新建，或「恢复默认」载入 DeepSeek V4.1 Flash。';
+      priceRows.appendChild(empty);
+      return;
+    }
+    state.prices.forEach(function (entry, index) {
+      priceRows.appendChild(buildPriceRow(entry, index));
+    });
+    updatePriceCounts();
+  }
+
+  /* 只在提示命中次数，不重建输入框——否则每次静默刷新都会抢走焦点。 */
+  function updatePriceCounts() {
+    if (!priceRows || !state.lastResult) return;
+    var nodes = priceRows.querySelectorAll('.price-count');
+    Array.prototype.forEach.call(nodes, function (node) {
+      var entry = state.prices[Number(node.getAttribute('data-index'))];
+      var hits = entry ? countMatches(entry, state.lastResult) : 0;
+      node.textContent = hits > 0 ? '本区间 ' + hits + ' 次' : '本区间 0 次';
+      node.title = '当前统计区间内命中该价格的请求数';
+    });
+  }
+
+  /* 区间里出现但价格簿没覆盖的模型：一键补条目，省得手打模型名。 */
+  function renderPriceUnpriced() {
+    var models;
+    var names;
+    var rest;
+    if (!priceUnpriced || !priceUnpricedChips) return;
+    priceUnpricedChips.textContent = '';
+    models = state.lastResult && state.lastResult.unpricedModels
+      ? state.lastResult.unpricedModels
+      : {};
+    names = Object.keys(models).sort(function (left, right) {
+      return models[right] - models[left];
+    });
+    if (!names.length) {
+      priceUnpriced.hidden = true;
+      return;
+    }
+    priceUnpriced.hidden = false;
+    names.slice(0, 8).forEach(function (modelName) {
+      var chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'price-chip';
+      chip.textContent = modelName + ' · ' + models[modelName] + ' 次';
+      chip.title = '添加该模型的价格条目';
+      chip.addEventListener('click', function () {
+        state.prices.push({
+          id: 'model-' + (normalizeModel(modelName) || Date.now()),
+          match: modelName,
+          input: 0,
+          cacheRead: 0,
+          output: 0
+        });
+        savePrices(state.prices);
+        state.priceRevision += 1;
+        renderPriceRows();
+        renderPriceUnpriced();
+        render();
+      });
+      priceUnpricedChips.appendChild(chip);
+    });
+    if (names.length > 8) {
+      rest = document.createElement('p');
+      rest.className = 'price-sub';
+      rest.textContent = '另有 ' + (names.length - 8) + ' 个模型未列出，可在上方手填。';
+      priceUnpricedChips.appendChild(rest);
+    }
+  }
+
+  function openPrice() {
+    if (!pricePanel) return;
+    renderPriceRows();
+    renderPriceUnpriced();
+    pricePanel.hidden = false;
+    if (priceBackdrop) priceBackdrop.hidden = false;
+    if (priceButton) {
+      priceButton.classList.add('is-active');
+      priceButton.setAttribute('aria-pressed', 'true');
+      priceButton.setAttribute('aria-expanded', 'true');
+    }
+    if (priceClose) priceClose.focus();
+  }
+
+  function closePrice() {
+    if (!pricePanel || pricePanel.hidden) return;
+    pricePanel.hidden = true;
+    if (priceBackdrop) priceBackdrop.hidden = true;
+    if (priceButton) {
+      priceButton.classList.remove('is-active');
+      priceButton.setAttribute('aria-pressed', 'false');
+      priceButton.setAttribute('aria-expanded', 'false');
     }
   }
 
@@ -890,10 +1314,23 @@
     healthButton.setAttribute('aria-expanded', 'false');
   }
 
+  /* 指标闪光块：两组指标一起切换，否则第二组会在首屏露出「—」。 */
+  function setMetricsLoading(loading) {
+    [metricsEl, rhythmEl].forEach(function (node) {
+      if (!node) return;
+      node.classList.toggle('is-loading', loading);
+      node.setAttribute('aria-busy', String(loading));
+    });
+  }
+
+  /* 整页骨架：先占住趋势 / 拆分 / 策略三块的位置，数据到达后同尺寸替换。 */
   function setSkeleton(loading) {
-    if (metricsEl) metricsEl.classList.toggle('is-loading', loading);
+    setMetricsLoading(loading);
     var page = document.querySelector('#view-usage .page');
-    if (page) page.classList.toggle('is-initial-loading', loading);
+    if (page) {
+      page.classList.toggle('is-initial-loading', loading);
+      page.setAttribute('aria-busy', String(loading));
+    }
   }
 
   function setMetric(id, text) {
@@ -1253,6 +1690,7 @@
       records ? records.length : -1,
       first,
       last,
+      state.priceRevision,
       Math.floor(state.now.getTime() / 60000)
     ].join('|');
   }
@@ -1281,10 +1719,17 @@
     var bounds = boundsFor(state.mode, state.now);
     var focus = state.focusBucket;
     var focusBounds = focus ? { from: focus.from, to: focus.to } : null;
-    var result = aggregate(state.data, state.mode, state.now, focusBounds || bounds);
+    var result = aggregate(state.data, state.mode, state.now, focusBounds || bounds, state.prices);
     var previous = state.compare
-      ? aggregate(state.data, state.mode, state.now, previousBounds(focusBounds || bounds))
+      ? aggregate(
+        state.data,
+        state.mode,
+        state.now,
+        previousBounds(focusBounds || bounds),
+        state.prices
+      )
       : null;
+    state.lastResult = result;
     var trendTotals = bucketTotals(
       state.data.records,
       bucketsFor(state.mode, bounds, state.now)
@@ -1303,6 +1748,7 @@
     setExactTitle('mInput', result.input, hasData);
     setExactTitle('mOutput', result.output, hasData);
     setExactTitle('mRemoved', result.removed, hasData, '估算');
+    renderRhythm(result, hasData);
 
     if (hasData) {
       cachedLabel = result.cached > 0 ? '含缓存 ' + formatCompact(result.cached) : '无缓存命中';
@@ -1373,6 +1819,54 @@
     }
 
     if (strategyHint) strategyHint.hidden = !(hasData && result.removed === 0 && removedItems === 0);
+
+    // 抽屉开着时只刷新命中次数与未定价模型，不重建输入框（会抢焦点）。
+    if (pricePanel && !pricePanel.hidden) {
+      updatePriceCounts();
+      renderPriceUnpriced();
+    }
+  }
+
+  /* 第二组指标：对话次数、最早/最晚工作时间、预估花费。 */
+  function renderRhythm(result, hasData) {
+    var windowWord = state.mode === 'today'
+      ? '当天'
+      : state.mode === 'yesterday' ? '昨天' : '区间';
+    var unpriced = result.unpricedRequests;
+    var costText = '—';
+    var costTextNote = '按价格设置估算 · 元';
+
+    if (hasData) {
+      if (result.requests > 0 && unpriced === result.requests) costText = '未定价';
+      else costText = formatMoney(result.cost);
+      if (unpriced > 0 && unpriced < result.requests) {
+        costTextNote = '按价格设置估算 · ' + unpriced + ' 次未定价';
+      } else if (unpriced > 0) {
+        costTextNote = '点「调整价格」补全单价';
+      }
+    }
+
+    setMetric('mSessions', hasData ? String(result.sessionCount) : '—');
+    setMetric('mFirst', hasData && result.firstAt ? formatHour(result.firstAt) : '—');
+    setMetric('mLast', hasData && result.lastAt ? formatHour(result.lastAt) : '—');
+    setMetric('mCost', costText);
+    setNote(sessionsNote, hasData ? '区间 ' + result.requests + ' 次请求' : '独立会话数');
+    setNote(firstNote, windowWord + '首次请求');
+    setNote(lastNote, windowWord + '最后一次请求');
+    setNote(costNote, costTextNote);
+    setClockTitle('mFirst', result.firstAt, hasData);
+    setClockTitle('mLast', result.lastAt, hasData);
+  }
+
+  /* 最早/最晚只显示时分；悬停给出完整日期时间，跨天窗口才不会看错。 */
+  function setClockTitle(id, ms, enabled) {
+    var node = document.getElementById(id);
+    if (!node) return;
+    if (!enabled || !ms) {
+      node.removeAttribute('title');
+      return;
+    }
+    node.title = formatDateClock(ms);
   }
 
   function setRefreshing(refreshing) {
@@ -1389,7 +1883,12 @@
     const initial = options && options.initial === true;
     const silent = options && options.silent === true;
     state.loading = true;
-    if (!initial && !silent) setRefreshing(true);
+    if (initial) setSkeleton(true);
+    if (!initial && !silent) {
+      setRefreshing(true);
+      // 手动刷新只闪指标（不整页重排），静默刷新完全不闪。
+      setMetricsLoading(true);
+    }
     try {
       const result = await loadData();
       if (result.ok) {
@@ -1400,8 +1899,9 @@
         // otherwise an auto-refresh would exclude records newer than page load.
         state.now = new Date();
         setNotice(false);
-        setSkeleton(false);
+        // 先填内容再摘骨架：反序会闪一帧空指标 / 空表格。
         render();
+        setSkeleton(false);
         updateSnapshot();
       } else {
         state.data = null;
@@ -1413,12 +1913,21 @@
         setMetric('mOutput', '—');
         setMetric('mRate', '—');
         setMetric('mRemoved', '—');
+        setMetric('mSessions', '—');
+        setMetric('mFirst', '—');
+        setMetric('mLast', '—');
+        setMetric('mCost', '—');
+        state.lastResult = null;
         setExactTitle('mInput', 0, false);
         setExactTitle('mOutput', 0, false);
         setExactTitle('mRemoved', 0, false);
         setNote(inputNote, '含缓存前缀');
         setNote(rateNote, '缓存读 ÷ 总输入');
         setNote(removedNote, '估算值，不等于账单节省');
+        setNote(sessionsNote, '独立会话数');
+        setNote(firstNote, '当天首次请求');
+        setNote(lastNote, '当天最后一次请求');
+        setNote(costNote, '按价格设置估算');
         if (strategyTotal) strategyTotal.textContent = '';
         if (strategyHint) strategyHint.hidden = true;
         renderEmptyState('暂无可展示的策略数据', '启动本地服务后点击刷新。');
@@ -1440,7 +1949,10 @@
       }
     } finally {
       state.loading = false;
-      if (!initial && !silent) setRefreshing(false);
+      if (!initial && !silent) {
+        setRefreshing(false);
+        setMetricsLoading(false);
+      }
     }
   }
 
@@ -1499,6 +2011,46 @@
   if (healthButton) {
     healthButton.addEventListener('click', toggleHealth);
   }
+
+  if (priceButton) {
+    priceButton.addEventListener('click', function () {
+      if (pricePanel && pricePanel.hidden) openPrice();
+      else closePrice();
+    });
+  }
+  if (costSettings) {
+    costSettings.addEventListener('click', openPrice);
+  }
+  if (priceClose) priceClose.addEventListener('click', closePrice);
+  if (priceBackdrop) priceBackdrop.addEventListener('click', closePrice);
+  if (priceAdd) {
+    priceAdd.addEventListener('click', function () {
+      state.prices.push({
+        id: 'model-' + Date.now(),
+        match: '',
+        input: 0,
+        cacheRead: 0,
+        output: 0
+      });
+      commitPrices();
+      renderPriceRows();
+      var inputs = priceRows ? priceRows.querySelectorAll('.price-name') : [];
+      if (inputs.length) inputs[inputs.length - 1].focus();
+    });
+  }
+  if (priceReset) {
+    priceReset.addEventListener('click', function () {
+      state.prices = defaultPrices();
+      savePrices(state.prices);
+      state.priceRevision += 1;
+      renderPriceRows();
+      renderPriceUnpriced();
+      render();
+    });
+  }
+  document.addEventListener('keydown', function (event) {
+    if (event.key === 'Escape') closePrice();
+  });
   document.addEventListener('click', function (event) {
     if (!healthPopover || healthPopover.hidden) return;
     if (event.target === healthButton) return;
@@ -1563,7 +2115,10 @@
 
   // 视图第一次显示时才测量分段控件并读取数据（隐藏容器宽度为 0）。
   document.addEventListener('vibe:view', function (event) {
-    if (!event.detail || event.detail.view !== 'usage') return;
+    if (!event.detail || event.detail.view !== 'usage') {
+      closePrice();
+      return;
+    }
     syncSegmentThumb(true);
     syncDimensionThumb();
     refresh({ silent: true });

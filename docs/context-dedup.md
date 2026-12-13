@@ -757,7 +757,7 @@ Runtime 归一化为：
 
 ### 卡片服务（实时读取归档）
 
-- 启动：`bash scripts/token-usage/serve_card.sh`（等价 `node tools/viewer/server.mjs --open usage`），默认监听 `http://127.0.0.1:8788/#usage`；同一服务也提供 `#timeline` / `#memory`。
+- 启动：`bash scripts/token-usage/serve_card.sh`（优先 Bun，缺失时回退 Node；等价 `bun tools/viewer/server.mjs --open usage`），默认监听 `http://127.0.0.1:8788/#usage`；同一服务也提供 `#timeline` / `#memory`。`VIEWER_RUNTIME=auto|bun|node` 或 `--runtime` 可强制一种运行时。
 - 参数：`--port <n>`（默认 8788，0 为随机端口）、`--host <addr>`（默认 `127.0.0.1`）、`--usage-dir <dir>`（别名 `--data-dir`；默认 `VIBE_TOKEN_USAGE_HOME` 或 `~/.config/opencode/token-usage`）。
 - 数据链路：`GET /api/usage` **每次请求都重新读取**归档 JSONL，响应 `Cache-Control: no-store`；页面每 15 秒静默刷新，页面隐藏时暂停，重新可见时立即刷新，也可点“刷新”按钮。页面默认统计**今天**，可切换昨天或最近 7 天；浅色 / 深色跟随系统。不再依赖预生成的 `token-usage-data.js`。
 - 静态资源仅允许首页、`/css/*.css`、`/js/*.js`；其余路径 404，不做目录遍历。仅监听本机回环地址，不暴露到网络。

@@ -17,10 +17,16 @@
  *   POST /api/clear                          -> clear injection archive
  *
  * Usage:
+ *   bun  tools/viewer/server.mjs [--port 8788] [--host 127.0.0.1]
  *   node tools/viewer/server.mjs [--port 8788] [--host 127.0.0.1]
  *                                [--injection-dir <dir>] [--usage-dir <dir>]
  *                                [--memory-db <file>] [--allow-remote]
+ *                                [--runtime auto|bun|node]
  *                                [--open timeline|memory|usage]
+ *
+ * Runs unchanged on Node and Bun. Bun uses `Bun.serve` + `bun:sqlite`;
+ * Node keeps the `node:http` adapter + `node:sqlite`. `--runtime` forces one
+ * path (the benchmark uses it); the default is the launcher's runtime.
  *
  * Archives can also be relocated with VIBE_PROMPT_INJECTION_HOME,
  * VIBE_TOKEN_USAGE_HOME and DELX_MEMORY_DB. Binding is loopback-only by
@@ -55,6 +61,10 @@ const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 const UNKNOWN_SESSION = "__unknown__";
 const MAX_PAYLOAD_RECORDS = 5000;
 const DEFAULT_PORT = 8788;
+const MAX_BODY_BYTES = 16 * 1024;
+
+/** Bun exposes a global `Bun` with `serve`; Node exposes neither. */
+const HAS_BUN = typeof Bun !== "undefined" && typeof Bun.serve === "function";
 
 const STATIC_FILES = new Map([
   ["/", { file: "index.html", type: "text/html; charset=utf-8" }],
@@ -261,6 +271,8 @@ export function buildCardPayload(records, options = {}) {
 /**
  * Read the live archive and build the payload. `dataDir` maps to
  * VIBE_TOKEN_USAGE_HOME; `from`/`to` are inclusive UTC `YYYY-MM-DD` keys.
+ * `sessionEnv` relocates the archive used for session → project labels, so a
+ * relocated injection archive is honoured instead of the default home.
  */
 function withUsageHome(dataDir, env) {
   const trimmed = typeof dataDir === "string" ? dataDir.trim() : "";
@@ -268,11 +280,18 @@ function withUsageHome(dataDir, env) {
 }
 
 export async function loadCardPayload(options = {}) {
-  const { dataDir, from = null, to = null, now = new Date(), env = process.env } = options;
+  const {
+    dataDir,
+    from = null,
+    to = null,
+    now = new Date(),
+    env = process.env,
+    sessionEnv = null,
+  } = options;
   const effectiveEnv = withUsageHome(dataDir, env);
   const [result, sessionProjects] = await Promise.all([
     readUsageLog({}, process.cwd(), { from, to, env: effectiveEnv }),
-    loadSessionProjects(effectiveEnv),
+    loadSessionProjects(sessionEnv ?? effectiveEnv),
   ]);
   return buildCardPayload(result.records, {
     files: result.files,
@@ -632,10 +651,19 @@ export function resolveMemoryDb(env = process.env) {
   return path.join(os.homedir(), ".delx-memory", "db.sqlite");
 }
 
+/** Both runtimes may hand SQLite text back as a Buffer (Node) or bytes (Bun). */
+function rawText(raw) {
+  if (raw === null || raw === undefined) return "";
+  if (typeof raw === "string") return raw;
+  if (ArrayBuffer.isView(raw)) {
+    return Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength).toString("utf8");
+  }
+  return String(raw);
+}
+
 /** delx-memory stores `value` as a JSON string (quotes + escapes); decode it. */
 function decodeMemoryValue(raw) {
-  if (raw === null || raw === undefined) return "";
-  const text = Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw);
+  const text = rawText(raw);
   if (text.startsWith('"')) {
     try {
       const parsed = JSON.parse(text);
@@ -649,7 +677,7 @@ function decodeMemoryValue(raw) {
 
 function decodeMemoryMeta(raw) {
   if (raw === null || raw === undefined || raw === "") return {};
-  const text = Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw);
+  const text = rawText(raw);
   try {
     const parsed = JSON.parse(text);
     return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
@@ -660,7 +688,7 @@ function decodeMemoryMeta(raw) {
 
 function splitMemoryTags(raw) {
   if (raw === null || raw === undefined) return [];
-  const text = Buffer.isBuffer(raw) ? raw.toString("utf8") : String(raw);
+  const text = rawText(raw);
   // tags 列是 ",a,b," 形式的逗号串（见 lesson:delx-memory-tags-storage-format）
   return text.split(",").filter(Boolean);
 }
@@ -721,9 +749,41 @@ export function buildMemoryPayload(rows, options = {}) {
   };
 }
 
+const MEMORY_QUERY =
+  "select key,value,tags,metadata,created_at,updated_at,ttl_expires_at from memory";
+
+// Bun cannot resolve `node:sqlite` and Node cannot resolve `bun:sqlite`. The
+// specifiers are assembled at runtime so neither launcher fails while parsing
+// the branch it never executes.
+const BUN_SQLITE = ["bun", "sqlite"].join(":");
+const NODE_SQLITE = ["node", "sqlite"].join(":");
+
+/**
+ * Read the memory table with the runtime's native SQLite driver. Both open the
+ * database read-only and close it before returning.
+ */
+async function readMemoryRows(dbPath) {
+  if (HAS_BUN) {
+    const { Database } = await import(BUN_SQLITE);
+    const db = new Database(dbPath, { readonly: true });
+    try {
+      return db.query(MEMORY_QUERY).all();
+    } finally {
+      db.close();
+    }
+  }
+  const { DatabaseSync } = await import(NODE_SQLITE);
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    return db.prepare(MEMORY_QUERY).all();
+  } finally {
+    db.close();
+  }
+}
+
 /**
  * Read the live delx-memory database (read-only). A missing database, a locked
- * file or a Node build without `node:sqlite` returns an empty payload with
+ * file or a runtime without a SQLite driver returns an empty payload with
  * `available:false` instead of failing the whole viewer.
  */
 export async function loadMemoryPayload(options = {}) {
@@ -745,21 +805,11 @@ export async function loadMemoryPayload(options = {}) {
   }
 
   try {
-    const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(resolved, { readOnly: true });
-    try {
-      rows = db
-        .prepare(
-          "select key,value,tags,metadata,created_at,updated_at,ttl_expires_at from memory"
-        )
-        .all();
-    } finally {
-      db.close();
-    }
+    rows = await readMemoryRows(resolved);
     available = true;
   } catch (err) {
     const message = String(err?.message ?? err);
-    error = /node:sqlite|ERR_UNKNOWN_BUILTIN_MODULE/i.test(message)
+    error = /node:sqlite|bun:sqlite|ERR_UNKNOWN_BUILTIN_MODULE|Could not resolve/i.test(message)
       ? "sqlite_unavailable"
       : "database_unreadable";
     if (error !== "sqlite_unavailable") {
@@ -770,49 +820,82 @@ export async function loadMemoryPayload(options = {}) {
   return buildMemoryPayload(rows, { source: resolved, available, error, now });
 }
 
-// ================================================================== server
+// ================================================================== runtime
 
-function send(res, status, headers, body, method) {
-  res.writeHead(status, headers);
-  if (method === "HEAD" || body === null || body === undefined) {
-    res.end();
-    return;
+/**
+ * Both runtimes share one request core. Node adapts `IncomingMessage` /
+ * `ServerResponse`; Bun adapts `Request` / `Response` through `Bun.serve`.
+ * `--runtime` only forces a path (useful for benchmarks); the default follows
+ * the runtime that launched this file.
+ */
+function resolveRuntime(preference = "auto") {
+  if (preference === "bun") {
+    if (!HAS_BUN) throw new Error("runtime=bun requires Bun (Bun.serve is unavailable)");
+    return "bun";
   }
-  res.end(body);
+  if (preference === "node") return "node";
+  if (preference !== "auto") throw new TypeError(`unknown runtime: ${preference}`);
+  return HAS_BUN ? "bun" : "node";
+}
+
+/** Bun's native gzip skips the Node zlib shim; Node keeps `node:zlib`. */
+function compress(text) {
+  if (HAS_BUN && typeof Bun.gzipSync === "function") return Bun.gzipSync(text);
+  return gzipSync(text);
+}
+
+// ============================================================ request core
+
+/** Normalize Node's header object and the Fetch `Headers` into one lowercase map. */
+function headersToObject(headers) {
+  const out = {};
+  if (!headers) return out;
+  if (typeof headers.forEach === "function" && typeof headers.get === "function") {
+    headers.forEach((value, key) => {
+      out[key.toLowerCase()] = value;
+    });
+    return out;
+  }
+  for (const [key, value] of Object.entries(headers)) {
+    if (value === undefined || value === null) continue;
+    out[key.toLowerCase()] = Array.isArray(value) ? value.join(", ") : String(value);
+  }
+  return out;
 }
 
 // Large archives (timeline payloads carry every entry body) compress well;
 // gzip keeps the 15s usage poll and the timeline load off the wire.
 const GZIP_MIN_CHARS = 2048;
 
-function acceptsGzip(request) {
-  return /gzip/i.test(String(request?.headers?.["accept-encoding"] || ""));
+const JSON_HEADERS = Object.freeze({
+  "Content-Type": "application/json; charset=utf-8",
+  "Cache-Control": "no-store",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+});
+
+function jsonResponse(status, value) {
+  return { status, headers: { ...JSON_HEADERS }, body: JSON.stringify(value) };
 }
 
-function sendJsonText(res, status, text, method, request, gzipHolder) {
-  const headers = {
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
-    "X-Content-Type-Options": "nosniff",
-    "Referrer-Policy": "no-referrer",
-  };
+function jsonTextResponse(status, text, request, gzipHolder) {
+  const headers = { ...JSON_HEADERS };
   let body = text;
-  if (request && text.length >= GZIP_MIN_CHARS && acceptsGzip(request)) {
+  const gzipWanted =
+    text.length >= GZIP_MIN_CHARS &&
+    /gzip/i.test(String(request.headers?.["accept-encoding"] || ""));
+  if (gzipWanted) {
     if (gzipHolder && gzipHolder.gzip) {
       body = gzipHolder.gzip;
     } else {
-      const packed = gzipSync(text);
+      const packed = compress(text);
       if (gzipHolder) gzipHolder.gzip = packed;
       body = packed;
     }
     headers["Content-Encoding"] = "gzip";
     headers["Vary"] = "Accept-Encoding";
   }
-  send(res, status, headers, body, method);
-}
-
-function sendJson(res, status, value, method, request) {
-  sendJsonText(res, status, JSON.stringify(value), method, request);
+  return { status, headers, body };
 }
 
 /* Small FIFO cache of serialized payloads. Entries are only reused when the
@@ -863,7 +946,213 @@ function validateDate(value, label) {
   return value;
 }
 
-function readJsonBody(request, limit = 16 * 1024) {
+/**
+ * Create the runtime-neutral request handler without listening. The adapter
+ * supplies `{ method, url, headers, body() }` and receives
+ * `{ status, headers, body }`; no HTTP runtime API leaks into this function.
+ */
+export function createViewerHandler(options = {}) {
+  const { injectionDir, usageDir, memoryDb, env = process.env } = options;
+  const injectionEnv = withInjectionHome(injectionDir, env);
+  const usageEnv = withUsageHome(usageDir, env);
+  const jsonCache = makeJsonCache(8);
+
+  return async function handleRequest(request) {
+    const method = String(request.method || "GET").toUpperCase();
+    const url = request.url;
+    if (!url) return jsonResponse(400, { error: "invalid_url" });
+
+    if (method === "POST" && url.pathname === "/api/clear") {
+      const contentType = String(request.headers["content-type"] || "")
+        .split(";")[0]
+        .trim()
+        .toLowerCase();
+      if (contentType !== "application/json") {
+        return jsonResponse(415, { error: "json_required" });
+      }
+      if (request.headers["x-requested-with"] !== "prompt-injection-viewer") {
+        return jsonResponse(403, { error: "missing_confirm_header" });
+      }
+      let body;
+      try {
+        body = await request.body();
+      } catch {
+        return jsonResponse(400, { error: "invalid_body" });
+      }
+      const scope = body?.scope;
+      const sessionID = typeof body?.session === "string" ? body.session.trim() : "";
+      if (scope !== "all" && scope !== "session") {
+        return jsonResponse(400, { error: "invalid_scope" });
+      }
+      if (scope === "session" && (!sessionID || sessionID.length > 512 || /[\r\n]/.test(sessionID))) {
+        return jsonResponse(400, { error: "invalid_session" });
+      }
+      try {
+        const result = await clearInjectionArchive({
+          dataDir: injectionDir,
+          env,
+          scope,
+          sessionID,
+        });
+        return jsonResponse(200, result);
+      } catch {
+        return jsonResponse(500, { error: "clear_failed" });
+      }
+    }
+
+    if (method !== "GET" && method !== "HEAD") {
+      return jsonResponse(405, { error: "method_not_allowed" });
+    }
+
+    if (url.pathname === "/api/injections") {
+      let from;
+      let to;
+      try {
+        from = validateDate(url.searchParams.get("from"), "from");
+        to = validateDate(url.searchParams.get("to"), "to");
+        if (from && to && from > to) {
+          return jsonResponse(400, { error: "range_reversed" });
+        }
+        const sessionParam = url.searchParams.get("session");
+        const sessionID =
+          typeof sessionParam === "string" && sessionParam.trim() !== ""
+            ? sessionParam.trim()
+            : null;
+        const signature = await archiveSignature(resolveInjectionHome(injectionEnv));
+        const cacheKey = ["injections", from || "", to || "", sessionID || "", signature].join("|");
+        let entry = jsonCache.get(cacheKey);
+        if (!entry) {
+          const payload = await loadInjectionPayload({
+            dataDir: injectionDir,
+            from,
+            to,
+            sessionID,
+            env,
+          });
+          entry = jsonCache.set(cacheKey, JSON.stringify(payload));
+        }
+        return jsonTextResponse(200, entry.text, request, entry);
+      } catch (error) {
+        const invalid = error instanceof TypeError;
+        if (!invalid) {
+          console.error("[viewer] injection read failed:", error?.message ?? error);
+        }
+        return jsonResponse(invalid ? 400 : 500, {
+          error: invalid ? "invalid_range" : "archive_unreadable",
+        });
+      }
+    }
+
+    if (url.pathname === "/api/usage") {
+      let from;
+      let to;
+      try {
+        from = validateDate(url.searchParams.get("from"), "from");
+        to = validateDate(url.searchParams.get("to"), "to");
+        if (from && to && from > to) {
+          return jsonResponse(400, { error: "range_reversed" });
+        }
+        // Keep the project-label cache warm so the key reflects it: labels come
+        // from the injection archive and change when that archive does.
+        await loadSessionProjects(injectionEnv);
+        const signature = await archiveSignature(resolveUsageHome(usageEnv));
+        const cacheKey = [
+          "usage",
+          from || "",
+          to || "",
+          signature,
+          sessionProjectCache.at,
+        ].join("|");
+        let entry = jsonCache.get(cacheKey);
+        if (!entry) {
+          const payload = await loadCardPayload({
+            dataDir: usageDir,
+            from,
+            to,
+            env,
+            sessionEnv: injectionEnv,
+          });
+          entry = jsonCache.set(cacheKey, JSON.stringify(payload));
+        }
+        return jsonTextResponse(200, entry.text, request, entry);
+      } catch (error) {
+        const invalid = error instanceof TypeError;
+        if (!invalid) {
+          console.error("[viewer] usage read failed:", error?.message ?? error);
+        }
+        return jsonResponse(invalid ? 400 : 500, {
+          error: invalid ? "invalid_range" : "archive_unreadable",
+        });
+      }
+    }
+
+    if (url.pathname === "/api/memory") {
+      try {
+        const payload = await loadMemoryPayload({ dbPath: memoryDb, env });
+        return jsonResponse(200, payload);
+      } catch (error) {
+        console.error("[viewer] memory read failed:", error?.message ?? error);
+        return jsonResponse(500, { error: "memory_unreadable" });
+      }
+    }
+
+    if (url.pathname === "/api/health") {
+      const archives = {
+        injection: resolveInjectionHome(injectionEnv),
+        usage: resolveUsageHome(usageEnv),
+        memory: memoryDb ? path.resolve(memoryDb) : resolveMemoryDb(env),
+      };
+      const checks = {};
+      for (const name of Object.keys(archives)) {
+        checks[name] = await describePath(archives[name]);
+      }
+      return jsonResponse(200, {
+        ok: true,
+        archive: archives.usage,
+        archives,
+        checks,
+        generatedAt: new Date().toISOString(),
+      });
+    }
+
+    // Browsers request this automatically; answer quietly instead of 404.
+    if (url.pathname === "/favicon.ico") {
+      return { status: 204, headers: { "Cache-Control": "no-cache" }, body: null };
+    }
+
+    const asset = STATIC_FILES.get(url.pathname);
+    if (!asset) return jsonResponse(404, { error: "not_found" });
+    const filePath = path.join(HERE, asset.file);
+    try {
+      const info = await stat(filePath);
+      const etag = `"${info.size.toString(16)}-${Math.floor(info.mtimeMs).toString(16)}"`;
+      const headers = {
+        "Content-Type": asset.type,
+        "Cache-Control": "no-cache",
+        ETag: etag,
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy":
+          "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+          "connect-src 'self'; img-src 'self' data:; base-uri 'none'; " +
+          "frame-ancestors 'none'; object-src 'none'",
+      };
+      // Revalidation is a 304 instead of re-sending ~10k lines of CSS/JS.
+      if (request.headers["if-none-match"] === etag) {
+        return { status: 304, headers, body: null };
+      }
+      const body = await readFile(filePath);
+      return { status: 200, headers, body };
+    } catch (error) {
+      console.error("[viewer] static read failed:", error?.message ?? error);
+      return jsonResponse(500, { error: "asset_unreadable" });
+    }
+  };
+}
+
+// ============================================================ node adapter
+
+function readNodeBody(request, limit = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks = [];
@@ -888,241 +1177,106 @@ function readJsonBody(request, limit = 16 * 1024) {
   });
 }
 
+function writeNodeResponse(response, result, method) {
+  response.writeHead(result.status, result.headers);
+  if (method === "HEAD" || result.body === null || result.body === undefined) {
+    response.end();
+    return;
+  }
+  response.end(result.body);
+}
+
 /**
- * Create the HTTP server without listening. Tests use this directly.
- * `injectionDir` maps to VIBE_PROMPT_INJECTION_HOME, `usageDir` to
- * VIBE_TOKEN_USAGE_HOME, `memoryDb` to the SQLite path.
+ * Create the Node HTTP server without listening. Kept under the original name
+ * and shape so existing tests and callers keep working; Bun callers use
+ * `startViewerServer` (or `--runtime bun`).
  */
 export function createViewerServer(options = {}) {
-  const {
-    injectionDir,
-    usageDir,
-    memoryDb,
-    env = process.env,
-  } = options;
-  const injectionEnv = withInjectionHome(injectionDir, env);
-  const usageEnv = withUsageHome(usageDir, env);
-  const jsonCache = makeJsonCache(8);
+  const handler = createViewerHandler(options);
 
   return http.createServer(async (request, response) => {
     const method = request.method ?? "GET";
-    let url;
+    let url = null;
     try {
       url = new URL(request.url ?? "/", "http://127.0.0.1");
     } catch {
-      sendJson(response, 400, { error: "invalid_url" }, method);
-      return;
+      url = null;
     }
-
-    if (method === "POST" && url.pathname === "/api/clear") {
-      const contentType = String(request.headers["content-type"] || "")
-        .split(";")[0]
-        .trim()
-        .toLowerCase();
-      if (contentType !== "application/json") {
-        sendJson(response, 415, { error: "json_required" }, method);
-        return;
-      }
-      if (request.headers["x-requested-with"] !== "prompt-injection-viewer") {
-        sendJson(response, 403, { error: "missing_confirm_header" }, method);
-        return;
-      }
-      let body;
-      try {
-        body = await readJsonBody(request);
-      } catch {
-        sendJson(response, 400, { error: "invalid_body" }, method);
-        return;
-      }
-      const scope = body?.scope;
-      const sessionID = typeof body?.session === "string" ? body.session.trim() : "";
-      if (scope !== "all" && scope !== "session") {
-        sendJson(response, 400, { error: "invalid_scope" }, method);
-        return;
-      }
-      if (scope === "session" && (!sessionID || sessionID.length > 512 || /[\r\n]/.test(sessionID))) {
-        sendJson(response, 400, { error: "invalid_session" }, method);
-        return;
-      }
-      try {
-        const result = await clearInjectionArchive({
-          dataDir: injectionDir,
-          env,
-          scope,
-          sessionID,
-        });
-        sendJson(response, 200, result, method);
-      } catch {
-        sendJson(response, 500, { error: "clear_failed" }, method);
-      }
-      return;
-    }
-
-    if (method !== "GET" && method !== "HEAD") {
-      sendJson(response, 405, { error: "method_not_allowed" }, method);
-      return;
-    }
-
-    if (url.pathname === "/api/injections") {
-      let from;
-      let to;
-      try {
-        from = validateDate(url.searchParams.get("from"), "from");
-        to = validateDate(url.searchParams.get("to"), "to");
-        if (from && to && from > to) {
-          sendJson(response, 400, { error: "range_reversed" }, method);
-          return;
-        }
-        const sessionParam = url.searchParams.get("session");
-        const sessionID =
-          typeof sessionParam === "string" && sessionParam.trim() !== ""
-            ? sessionParam.trim()
-            : null;
-        const signature = await archiveSignature(resolveInjectionHome(injectionEnv));
-        const cacheKey = ["injections", from || "", to || "", sessionID || "", signature].join("|");
-        let entry = jsonCache.get(cacheKey);
-        if (!entry) {
-          const payload = await loadInjectionPayload({
-            dataDir: injectionDir,
-            from,
-            to,
-            sessionID,
-            env,
-          });
-          entry = jsonCache.set(cacheKey, JSON.stringify(payload));
-        }
-        sendJsonText(response, 200, entry.text, method, request, entry);
-      } catch (error) {
-        const invalid = error instanceof TypeError;
-        if (!invalid) {
-          console.error("[viewer] injection read failed:", error?.message ?? error);
-        }
-        sendJson(
-          response,
-          invalid ? 400 : 500,
-          { error: invalid ? "invalid_range" : "archive_unreadable" },
-          method
-        );
-      }
-      return;
-    }
-
-    if (url.pathname === "/api/usage") {
-      let from;
-      let to;
-      try {
-        from = validateDate(url.searchParams.get("from"), "from");
-        to = validateDate(url.searchParams.get("to"), "to");
-        if (from && to && from > to) {
-          sendJson(response, 400, { error: "range_reversed" }, method);
-          return;
-        }
-        // Keep the project-label cache warm so the key reflects it: labels come
-        // from the injection archive and change when that archive does.
-        await loadSessionProjects(usageEnv);
-        const signature = await archiveSignature(resolveUsageHome(usageEnv));
-        const cacheKey = [
-          "usage",
-          from || "",
-          to || "",
-          signature,
-          sessionProjectCache.at,
-        ].join("|");
-        let entry = jsonCache.get(cacheKey);
-        if (!entry) {
-          const payload = await loadCardPayload({ dataDir: usageDir, from, to, env });
-          entry = jsonCache.set(cacheKey, JSON.stringify(payload));
-        }
-        sendJsonText(response, 200, entry.text, method, request, entry);
-      } catch (error) {
-        const invalid = error instanceof TypeError;
-        if (!invalid) {
-          console.error("[viewer] usage read failed:", error?.message ?? error);
-        }
-        sendJson(
-          response,
-          invalid ? 400 : 500,
-          { error: invalid ? "invalid_range" : "archive_unreadable" },
-          method
-        );
-      }
-      return;
-    }
-
-    if (url.pathname === "/api/memory") {
-      try {
-        const payload = await loadMemoryPayload({ dbPath: memoryDb, env });
-        sendJson(response, 200, payload, method);
-      } catch (error) {
-        console.error("[viewer] memory read failed:", error?.message ?? error);
-        sendJson(response, 500, { error: "memory_unreadable" }, method);
-      }
-      return;
-    }
-
-    if (url.pathname === "/api/health") {
-      const archives = {
-        injection: resolveInjectionHome(injectionEnv),
-        usage: resolveUsageHome(usageEnv),
-        memory: memoryDb ? path.resolve(memoryDb) : resolveMemoryDb(env),
-      };
-      const checks = {};
-      for (const name of Object.keys(archives)) {
-        checks[name] = await describePath(archives[name]);
-      }
-      sendJson(
-        response,
-        200,
-        {
-          ok: true,
-          archive: archives.usage,
-          archives,
-          checks,
-          generatedAt: new Date().toISOString(),
-        },
-        method
-      );
-      return;
-    }
-
-    // Browsers request this automatically; answer quietly instead of 404.
-    if (url.pathname === "/favicon.ico") {
-      send(response, 204, { "Cache-Control": "no-cache" }, null, method);
-      return;
-    }
-
-    const asset = STATIC_FILES.get(url.pathname);
-    if (!asset) {
-      sendJson(response, 404, { error: "not_found" }, method);
-      return;
-    }
-    const filePath = path.join(HERE, asset.file);
+    let result;
     try {
-      const info = await stat(filePath);
-      const etag = `"${info.size.toString(16)}-${Math.floor(info.mtimeMs).toString(16)}"`;
-      const headers = {
-        "Content-Type": asset.type,
-        "Cache-Control": "no-cache",
-        ETag: etag,
-        "X-Content-Type-Options": "nosniff",
-        "Referrer-Policy": "no-referrer",
-        "Content-Security-Policy":
-          "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
-          "connect-src 'self'; img-src 'self' data:; base-uri 'none'; " +
-          "frame-ancestors 'none'; object-src 'none'",
-      };
-      // Revalidation is a 304 instead of re-sending ~10k lines of CSS/JS.
-      if (request.headers["if-none-match"] === etag) {
-        send(response, 304, headers, null, method);
-        return;
-      }
-      const body = await readFile(filePath);
-      send(response, 200, headers, body, method);
+      result = await handler({
+        method,
+        url,
+        headers: headersToObject(request.headers),
+        body: () => readNodeBody(request),
+      });
     } catch (error) {
-      console.error("[viewer] static read failed:", error?.message ?? error);
-      sendJson(response, 500, { error: "asset_unreadable" }, method);
+      console.error("[viewer] request failed:", error?.message ?? error);
+      result = jsonResponse(500, { error: "internal_error" });
     }
+    writeNodeResponse(response, result, method);
   });
+}
+
+// ============================================================= bun adapter
+
+function readFetchBody(request, limit = MAX_BODY_BYTES) {
+  return (async () => {
+    // Bun buffers the body before `fetch` runs, so reject on the declared size
+    // first and on the decoded size after, instead of holding it in a string.
+    if (Number(request.headers.get("content-length") || 0) > limit) {
+      throw new Error("body_too_large");
+    }
+    const text = await request.text();
+    if (text.length > limit) throw new Error("body_too_large");
+    return text.trim() ? JSON.parse(text) : {};
+  })();
+}
+
+function startBunServer({ host, port, injectionDir, usageDir, memoryDb, env }) {
+  const handler = createViewerHandler({ injectionDir, usageDir, memoryDb, env });
+
+  const server = Bun.serve({
+    hostname: host,
+    port,
+    development: false,
+    async fetch(request) {
+      const method = String(request.method || "GET").toUpperCase();
+      let url = null;
+      try {
+        url = new URL(request.url);
+      } catch {
+        url = null;
+      }
+      let result;
+      try {
+        result = await handler({
+          method,
+          url,
+          headers: headersToObject(request.headers),
+          body: () => readFetchBody(request),
+        });
+      } catch (error) {
+        console.error("[viewer] request failed:", error?.message ?? error);
+        result = jsonResponse(500, { error: "internal_error" });
+      }
+      const headers = new Headers();
+      for (const [key, value] of Object.entries(result.headers)) headers.set(key, value);
+      const body =
+        method === "HEAD" || result.body === null || result.body === undefined ? null : result.body;
+      return new Response(body, { status: result.status, headers });
+    },
+  });
+
+  // `node:http` servers expose close(cb); keep that shape for callers.
+  if (typeof server.close !== "function") {
+    const stop = server.stop.bind(server);
+    server.close = (callback) => {
+      stop(true);
+      if (typeof callback === "function") callback();
+    };
+  }
+  return server;
 }
 
 /** Loopback-only by default: archives and memory contain full prompt bodies. */
@@ -1138,7 +1292,9 @@ export function isLoopbackHost(host) {
 
 /**
  * Start listening. `port: 0` picks a free port (tests).
- * @returns {Promise<{server: import("node:http").Server, host: string, port: number, url: string}>}
+ * `runtime: "auto"` follows the launcher (`bun` or `node`); passing
+ * `"node"`/`"bun"` forces a path, which is what the benchmark uses.
+ * @returns {Promise<{server: any, host: string, port: number, url: string, runtime: string}>}
  */
 export async function startViewerServer(options = {}) {
   const {
@@ -1149,6 +1305,7 @@ export async function startViewerServer(options = {}) {
     memoryDb,
     env = process.env,
     allowRemote = false,
+    runtime = "auto",
   } = options;
   if (!allowRemote && !isLoopbackHost(host)) {
     throw new Error(
@@ -1156,6 +1313,15 @@ export async function startViewerServer(options = {}) {
         "prompt / memory bodies; pass --allow-remote only on a trusted network"
     );
   }
+  const mode = resolveRuntime(runtime);
+  const urlHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+
+  if (mode === "bun") {
+    const server = startBunServer({ host, port, injectionDir, usageDir, memoryDb, env });
+    const actualPort = server.port ?? port;
+    return { server, host, port: actualPort, url: `http://${urlHost}:${actualPort}/`, runtime: mode };
+  }
+
   const server = createViewerServer({ injectionDir, usageDir, memoryDb, env });
   await new Promise((resolve, reject) => {
     const onError = (error) => {
@@ -1172,13 +1338,13 @@ export async function startViewerServer(options = {}) {
   });
   const address = server.address();
   const actualPort = typeof address === "object" && address ? address.port : port;
-  const urlHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-  return { server, host, port: actualPort, url: `http://${urlHost}:${actualPort}/` };
+  return { server, host, port: actualPort, url: `http://${urlHost}:${actualPort}/`, runtime: mode };
 }
 
 // ===================================================================== CLI
 
 const VIEW_NAMES = new Set(["timeline", "memory", "usage"]);
+const RUNTIME_NAMES = new Set(["auto", "node", "bun"]);
 
 function parseArgs(argv) {
   const options = {
@@ -1189,6 +1355,7 @@ function parseArgs(argv) {
     memoryDb: undefined,
     allowRemote: false,
     open: "timeline",
+    runtime: "auto",
   };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -1216,6 +1383,10 @@ function parseArgs(argv) {
       options.memoryDb = takeValue();
     } else if (flag === "--allow-remote") {
       options.allowRemote = true;
+    } else if (flag === "--runtime") {
+      const value = takeValue();
+      if (!RUNTIME_NAMES.has(value)) throw new Error("--runtime must be auto, node or bun");
+      options.runtime = value;
     } else if (flag === "--open") {
       const value = takeValue();
       if (!VIEW_NAMES.has(value)) {
@@ -1232,7 +1403,8 @@ function parseArgs(argv) {
 }
 
 function printHelp() {
-  console.log(`Usage: node tools/viewer/server.mjs [options]
+  console.log(`Usage: bun tools/viewer/server.mjs [options]
+       node tools/viewer/server.mjs [options]
 
 Options:
   -p, --port <n>         listen port (default ${DEFAULT_PORT}; 0 = random)
@@ -1246,6 +1418,8 @@ Options:
       --data-dir <dir>   alias of --usage-dir
       --memory-db <file> delx-memory SQLite path
                          (default DELX_MEMORY_DB or ~/.delx-memory/db.sqlite)
+      --runtime <name>   auto (default) | bun | node; bun uses Bun.serve and
+                         bun:sqlite, node keeps the node:http adapter
       --allow-remote     allow a non-loopback bind (exposes prompt and memory
                          bodies; trusted networks only)
       --open <view>      print the URL for timeline|memory|usage (default
@@ -1278,9 +1452,10 @@ if (isMain) {
       );
     }
     startViewerServer(options).then(
-      ({ server, url }) => {
+      ({ server, url, runtime }) => {
         const suffix = options.open === "timeline" ? "" : `#${options.open}`;
         console.log(`Viewer              → ${url}${suffix}`);
+        console.log(`Runtime             → ${runtime}`);
         console.log(`Injection archive   → ${injectionArchive}`);
         console.log(`Token usage archive → ${usageArchive}`);
         console.log(`Memory database     → ${memoryDb}`);

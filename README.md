@@ -172,7 +172,8 @@ bash scripts/tests/test-context-dedup.sh
 - 查看器（全高轨迹视图：左侧栏顶部是标题与「用量 / 记忆 / 对话」菜单，选择「对话」时下方才展开对话列表；清除记录固定在左栏底部，无搜索框；右侧顶部平铺三轨概览、下方事件列表独立滚动；概览条支持鼠标滚轮缩放（区域内不触发页面滚动）、单击单选、拖动框选；点击事件行打开右侧全局详情抽屉，预览按工具 / 系统提示词 / 注入 / Markdown 分别渲染并链接 URL；系统提示词 / 完整注入优先于同轮用户输入显示；按时间正序全量显示（最早在上，无分页）；支持按对话或全量清除记录，带二次确认；右下角有回顶/到底快捷按钮；默认只监听回环地址，非回环需显式 `--allow-remote`；单次最多返回最近 5000 条）：
 
 ```bash
-node tools/viewer/server.mjs
+bun  tools/viewer/server.mjs   # 推荐：Bun.serve + bun:sqlite，内存与启动开销更低
+node tools/viewer/server.mjs   # 兼容路径：node:http + node:sqlite（Node 22.5+）
 # 浏览器打开 http://127.0.0.1:8788/（默认用量视图）
 # #timeline = 对话， #memory = 记忆（默认用量）
 ```
@@ -221,10 +222,14 @@ bash scripts/tests/test-audit.sh              # 工具自测（使用虚构路�
 - **对话**：系统提示词 / 用户输入 / 注入 / 工具 / MCP / 技能调用，按对话分组、按时间正序展示；对话列表在该菜单下才展开。概览上方附上下文体积条（按记录类别累计，标出快照 / 压缩点），长会话分片渲染。
 
 ```bash
-node tools/viewer/server.mjs                 # 默认 http://127.0.0.1:8788/
-node tools/viewer/server.mjs --open memory   # 打印 #memory 入口
-bash scripts/token-usage/serve_card.sh       # 等价：启动并打印 #usage 入口
+bun  tools/viewer/server.mjs                 # 默认 http://127.0.0.1:8788/（Bun 启动）
+node tools/viewer/server.mjs --open memory   # 打印 #memory 入口（Node 启动）
+bun  tools/viewer/server.mjs --runtime node  # 强制走 node:http 适配器（A/B 对比）
+bash scripts/token-usage/serve_card.sh       # 优先 bun，缺失时回退 node
 ```
+
+- 运行时选择：默认跟随启动器（`bun` → `Bun.serve` + `bun:sqlite`；`node` → `node:http` + `node:sqlite`）；`--runtime auto|bun|node` 可显式指定。两种路径共用同一请求核心、同一静态资源白名单与同一安全头。
+- 基准脚本：`node scripts/bench/viewer-runtime-bench.mjs`（伪造归档 + 启动耗时 / 空载 RSS / 各端点 p50 / 吞吐），用于回归对比，不是 SLA。
 
 - 每次 API 请求都重新读取归档 / 数据库（`Cache-Control: no-store`），无快照、无构建、无外部网络请求
 - 静态资源仅允许首页、`css/*`、`js/*`；其余路径 404，不做目录遍历
