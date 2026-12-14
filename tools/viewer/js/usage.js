@@ -102,23 +102,96 @@
   }
 
   /* ---------------------------------------------------------------- 模型价格
-     花费是本地估算：单价存在浏览器，不写回用量归档。记录里只有模型名，
-     所以价格簿按「模型名包含匹配」结算，多个别名用逗号分隔。 */
+     花费是本地估算：单价存在浏览器，不写回用量归档。记录里只有模型名和请求
+     时间，所以价格簿按「模型名包含匹配」结算，多个别名用逗号分隔。
 
-  var PRICE_STORAGE_KEY = 'vibe.viewer.modelPrices.v1';
+     价目分两种形态：分时价（peak / offPeak，DeepSeek 这类按时段定价）和
+     统一价（flat，绝大多数厂商只给一档）。币种按厂商报价，国内模型人民币、
+     OpenAI / Anthropic 美元，混合时按币种分别汇总，不做汇率折算。 */
 
-  /* 默认只带 DeepSeek V4.1 Flash（本查看器常用模型）。单价参照 DeepSeek 官方
-     公开价目卡的量级（缓存未命中 / 缓存命中 / 输出，元/百万 token），只是参考
-     默认值，实际单价在抽屉里随时可改。 */
+  var PRICE_STORAGE_KEY = 'vibe.viewer.modelPrices.v2';
+  // 更早的查看器用过不带版本号的键，按顺序读，先命中先用。
+  var LEGACY_PRICE_KEYS = ['vibe.viewer.modelPrices.v1', 'vibe.viewer.modelPrices'];
+  var BEIJING_OFFSET_MS = 8 * 3600 * 1000;
+
+  /* DeepSeek 计费口径（2026 官方价目卡）：北京时间周一至周五（不含法定
+     节假日）9:00-12:00、14:00-18:00 为高峰，其余时间（含周末、节假日全天）
+     为低谷，低谷价为高峰价的一半。节假日按 2026 年国务院安排，跨年后需按
+     新一年的安排补充。 */
+  var PEAK_WINDOWS = [[9, 12], [14, 18]];
+  var CN_HOLIDAYS = {
+    '2026-01-01': 1, '2026-01-02': 1, '2026-01-03': 1,
+    '2026-02-15': 1, '2026-02-16': 1, '2026-02-17': 1, '2026-02-18': 1,
+    '2026-02-19': 1, '2026-02-20': 1, '2026-02-21': 1, '2026-02-22': 1,
+    '2026-02-23': 1,
+    '2026-04-04': 1, '2026-04-05': 1, '2026-04-06': 1,
+    '2026-05-01': 1, '2026-05-02': 1, '2026-05-03': 1, '2026-05-04': 1,
+    '2026-05-05': 1,
+    '2026-06-19': 1, '2026-06-20': 1, '2026-06-21': 1,
+    '2026-09-25': 1, '2026-09-26': 1, '2026-09-27': 1,
+    '2026-10-01': 1, '2026-10-02': 1, '2026-10-03': 1, '2026-10-04': 1,
+    '2026-10-05': 1, '2026-10-06': 1, '2026-10-07': 1
+  };
+
+  /* 默认价目取自各厂商官方价目卡（2026-12 抓取），顺序为
+     输入未命中 / 缓存命中 / 输出，单位为每百万 token：
+     - DeepSeek https://api-docs.deepseek.com/zh-cn/quick_start/pricing
+       分时价：高峰 2 / 0.04 / 8，空闲 1 / 0.02 / 4；`deepseek-flash` 即
+       DeepSeek-V4.1-Flash，旧名 deepseek-v4-flash 同价。
+     - 智谱 GLM https://docs.bigmodel.cn/cn/guide/start/pricing
+       统一价：GLM-5.3 / GLM-5.2 为 8 / 2 / 28，GLM-5.3-Flash 为 0.8 / 0.23 / 2.8。
+     - OpenAI https://openai.com/index/introducing-gpt-6-1-sol/
+       统一价（美元）：gpt-6.1-sol 为 2 / 0.10 / 10。
+     - Anthropic https://www.anthropic.com/pricing
+       统一价（美元）：Claude Fable 5.2 为 8 / 0.20 / 40。
+     精确的子型号（glm-5.3-flash）排在基础型号之前，包含匹配才不会串价。 */
   var DEFAULT_PRICES = [
     {
       id: 'deepseek-v4.1-flash',
-      match: 'deepseek-v4.1-flash, deepseek-flash',
-      input: 2,
-      cacheRead: 0.2,
-      output: 3
+      match: 'deepseek-v4.1-flash, deepseek-flash, deepseek-v4-flash',
+      currency: 'CNY',
+      peak: { input: 2, cacheRead: 0.04, output: 8 },
+      offPeak: { input: 1, cacheRead: 0.02, output: 4 }
+    },
+    {
+      id: 'glm-5.3-flash',
+      match: 'glm-5.3-flash',
+      currency: 'CNY',
+      flat: { input: 0.8, cacheRead: 0.23, output: 2.8 }
+    },
+    {
+      id: 'glm-5.3',
+      match: 'glm-5.3',
+      currency: 'CNY',
+      flat: { input: 8, cacheRead: 2, output: 28 }
+    },
+    {
+      id: 'glm-5.2',
+      match: 'glm-5.2',
+      currency: 'CNY',
+      flat: { input: 8, cacheRead: 2, output: 28 }
+    },
+    {
+      id: 'gpt-6.1-sol',
+      match: 'gpt-6.1-sol',
+      currency: 'USD',
+      flat: { input: 2, cacheRead: 0.1, output: 10 }
+    },
+    {
+      id: 'claude-fable-5.2',
+      match: 'claude-fable-5.2, claude fable 5.2',
+      currency: 'USD',
+      flat: { input: 8, cacheRead: 0.2, output: 40 }
     }
   ];
+
+  var CURRENCY_SYMBOLS = { CNY: '¥', USD: '$' };
+
+  /* 美元兑人民币汇率默认值：exchangerate-api.com 2026-12-13 快照
+     （1 USD = 6.6956 CNY）。价格抽屉里可以按当日汇率调整。 */
+  var DEFAULT_USD_CNY = 6.6956;
+  var CURRENCY_STORAGE_KEY = 'vibe.viewer.displayCurrency';
+  var RATE_STORAGE_KEY = 'vibe.viewer.usdCnyRate';
 
   /* 模型名归一：忽略大小写、连字符、点和空格，`v4.1-flash` 与 `v41flash`
      视为同一个键，避免同一个模型因为命名风格不同而漏定价。 */
@@ -128,14 +201,98 @@
       .replace(/[^a-z0-9]+/g, '');
   }
 
-  function clonePrice(entry) {
+  function rateNumber(value) {
+    return Number(value) || 0;
+  }
+
+  function normalizeRate(value) {
+    var rate = value || {};
     return {
-      id: entry.id || entry.match || '',
-      match: entry.match || '',
-      input: Number(entry.input) || 0,
-      cacheRead: Number(entry.cacheRead) || 0,
-      output: Number(entry.output) || 0
+      input: rateNumber(rate.input),
+      cacheRead: rateNumber(rate.cacheRead),
+      output: rateNumber(rate.output)
     };
+  }
+
+  function halfRate(rate) {
+    return {
+      input: rate.input / 2,
+      cacheRead: rate.cacheRead / 2,
+      output: rate.output / 2
+    };
+  }
+
+  function clonePrice(entry) {
+    var source = entry || {};
+    var price = {
+      id: source.id || source.match || '',
+      match: source.match || '',
+      currency: source.currency === 'USD' ? 'USD' : 'CNY'
+    };
+    if (source.flat) {
+      price.flat = normalizeRate(source.flat);
+      return price;
+    }
+    if (source.peak || source.offPeak) {
+      price.peak = normalizeRate(source.peak);
+      price.offPeak = source.offPeak ? normalizeRate(source.offPeak) : halfRate(price.peak);
+      return price;
+    }
+    // 更早的价格簿把单一价放在顶层：按 DeepSeek 口径视为高峰价，低谷取半价。
+    price.peak = normalizeRate(source);
+    price.offPeak = halfRate(price.peak);
+    return price;
+  }
+
+  /* 计价形态：统一价（flat）或分时价（peak / offPeak）。 */
+  function priceMode(entry) {
+    return entry && entry.flat ? 'flat' : 'tiered';
+  }
+
+  function currencyOf(price) {
+    return price && price.currency === 'USD' ? 'USD' : 'CNY';
+  }
+
+  function addMoney(sum, currency, amount) {
+    sum[currency] = (sum[currency] || 0) + amount;
+  }
+
+  function hasMoney(sum) {
+    return Object.keys(sum || {}).some(function (currency) {
+      return sum[currency] > 0;
+    });
+  }
+
+  function scaleRate(rate, factor) {
+    return {
+      input: rate.input * factor,
+      cacheRead: rate.cacheRead * factor,
+      output: rate.output * factor
+    };
+  }
+
+  /* 把一条价目折算到目标币种；同币种原样返回，避免无谓的精度抖动。 */
+  function convertPrice(entry, target, usdCny) {
+    var from = entry.currency === 'USD' ? 'USD' : 'CNY';
+    var price;
+    var factor;
+    if (from === target) return entry;
+    factor = target === 'CNY' ? usdCny : 1 / usdCny;
+    price = { id: entry.id, match: entry.match, currency: target };
+    if (entry.flat) {
+      price.flat = scaleRate(entry.flat, factor);
+    } else {
+      price.peak = scaleRate(entry.peak, factor);
+      price.offPeak = scaleRate(entry.offPeak, factor);
+    }
+    return price;
+  }
+
+  function convertPrices(prices, target, usdCny) {
+    var rate = isFinite(usdCny) && usdCny > 0 ? usdCny : DEFAULT_USD_CNY;
+    return (Array.isArray(prices) ? prices : []).map(function (entry) {
+      return convertPrice(entry, target === 'USD' ? 'USD' : 'CNY', rate);
+    });
   }
 
   function defaultPrices() {
@@ -148,27 +305,65 @@
     if (!Array.isArray(list)) return [];
     var cleaned = [];
     list.forEach(function (entry, index) {
+      var price;
       if (!entry || typeof entry !== 'object') return;
-      var price = clonePrice(entry);
+      price = clonePrice(entry);
       if (!price.match.trim()) return;
-      price.input = Math.max(0, price.input);
-      price.cacheRead = Math.max(0, price.cacheRead);
-      price.output = Math.max(0, price.output);
+      ['flat', 'peak', 'offPeak'].forEach(function (tier) {
+        if (!price[tier]) return;
+        price[tier].input = Math.max(0, price[tier].input);
+        price[tier].cacheRead = Math.max(0, price[tier].cacheRead);
+        price[tier].output = Math.max(0, price[tier].output);
+      });
       if (!price.id) price.id = 'price-' + index;
       cleaned.push(price);
     });
     return cleaned;
   }
 
-  function loadPrices() {
-    var raw;
+  function readStoredPrices(key) {
+    var raw = global.localStorage ? global.localStorage.getItem(key) : null;
     var parsed;
+    if (!raw) return null;
+    parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : null;
+  }
+
+  /* 旧的价格簿只有 DeepSeek 一条：载入后把缺失的内置官方价目补进来，
+     用户自己改过的条目保持原样。 */
+  function withMissingDefaults(prices) {
+    var list = prices.slice();
+    defaultPrices().forEach(function (entry) {
+      var covered = list.some(function (candidate) {
+        return candidate.id === entry.id ||
+          normalizeModel(candidate.match) === normalizeModel(entry.match);
+      });
+      if (!covered) list.push(entry);
+    });
+    return list;
+  }
+
+  function loadPrices() {
+    var stored;
+    var legacy;
+    var index;
+    var merged;
     try {
-      raw = global.localStorage ? global.localStorage.getItem(PRICE_STORAGE_KEY) : null;
-      if (raw) {
-        /* 空数组是有意的（用户删光了所有模型价格），只有解析失败才回到默认。 */
-        parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) return sanitizePrices(parsed);
+      stored = readStoredPrices(PRICE_STORAGE_KEY);
+      if (stored) {
+        // 合并后立刻落盘，用户之后删除某条内置价目才不会被再次补回。
+        merged = withMissingDefaults(sanitizePrices(stored));
+        savePrices(merged);
+        return merged;
+      }
+      for (index = 0; index < LEGACY_PRICE_KEYS.length; index += 1) {
+        // 旧键只有单档价格，读入后由 clonePrice 折算低谷价。
+        legacy = readStoredPrices(LEGACY_PRICE_KEYS[index]);
+        if (legacy) {
+          merged = withMissingDefaults(sanitizePrices(legacy));
+          savePrices(merged);
+          return merged;
+        }
       }
     } catch (error) {
       // 隐私模式或手工改坏的 JSON：退回默认价目。
@@ -183,6 +378,40 @@
       }
     } catch (error) {
       // 写不进去就只在本次会话生效，不阻断页面。
+    }
+  }
+
+  /* 计算币种与汇率也只存在本机：币种默认人民币，汇率默认取
+     exchangerate-api.com 的快照值，用户改过就优先用改过的。 */
+  function loadDisplayCurrency() {
+    var raw;
+    try {
+      raw = global.localStorage ? global.localStorage.getItem(CURRENCY_STORAGE_KEY) : null;
+    } catch (error) {
+      raw = null;
+    }
+    return raw === 'USD' ? 'USD' : 'CNY';
+  }
+
+  function loadFxRate() {
+    var value;
+    try {
+      value = Number(
+        global.localStorage ? global.localStorage.getItem(RATE_STORAGE_KEY) : null
+      );
+    } catch (error) {
+      value = NaN;
+    }
+    return isFinite(value) && value > 0 ? value : DEFAULT_USD_CNY;
+  }
+
+  function saveCurrencyPreference(currency, fxRate) {
+    try {
+      if (!global.localStorage) return;
+      global.localStorage.setItem(CURRENCY_STORAGE_KEY, currency);
+      global.localStorage.setItem(RATE_STORAGE_KEY, String(fxRate));
+    } catch (error) {
+      // 隐私模式下只在本次会话生效。
     }
   }
 
@@ -206,29 +435,71 @@
     return null;
   }
 
-  /* 输入含缓存：缓存命中部分按 cacheRead 计价，其余按 input 计价。 */
-  function recordCost(row, price) {
+  function beijingDayKey(date) {
+    var month = date.getUTCMonth() + 1;
+    var day = date.getUTCDate();
+    return date.getUTCFullYear() + '-' +
+      (month < 10 ? '0' + month : month) + '-' +
+      (day < 10 ? '0' + day : day);
+  }
+
+  /* 请求时间是否落在高峰：一律按北京时间判断，不受浏览器本地时区影响。 */
+  function isPeakTime(ms) {
+    var at;
+    var hour;
+    if (!isFinite(ms)) return false;
+    at = new Date(Number(ms) + BEIJING_OFFSET_MS);
+    if (at.getUTCDay() === 0 || at.getUTCDay() === 6) return false;
+    if (CN_HOLIDAYS[beijingDayKey(at)]) return false;
+    hour = at.getUTCHours();
+    return PEAK_WINDOWS.some(function (window) {
+      return hour >= window[0] && hour < window[1];
+    });
+  }
+
+  /* 输入含缓存：缓存命中部分按 cacheRead 计价，其余按 input 计价；分时价按
+     请求时间取档，统一价不分时段。`peak` 可由调用方预先算好，避免重复判断。 */
+  function recordCost(row, price, peak) {
+    var tier;
+    var rate;
+    var input;
+    var cached;
+    var uncached;
+    var output;
     if (!price || !row) return 0;
-    var input = row[1] || 0;
-    var cached = Math.min(row[3] || 0, input);
-    var uncached = Math.max(0, input - cached);
-    var output = row[2] || 0;
+    tier = peak === undefined ? isPeakTime(row[0]) : !!peak;
+    rate = price.flat || (tier ? price.peak : price.offPeak);
+    if (!rate) return 0;
+    input = row[1] || 0;
+    cached = Math.min(row[3] || 0, input);
+    uncached = Math.max(0, input - cached);
+    output = row[2] || 0;
     return (
-      (uncached * price.input + cached * price.cacheRead + output * price.output) / 1e6
+      (uncached * rate.input + cached * rate.cacheRead + output * rate.output) / 1e6
     );
   }
 
-  function boundsFor(mode, now) {
+  function boundsFor(mode, now, records) {
     var year = now.getFullYear();
     var month = now.getMonth();
     var date = now.getDate();
     var todayStart = new Date(year, month, date).getTime();
+    var earliest = 0;
 
     if (mode === 'yesterday') {
       return { from: new Date(year, month, date - 1).getTime(), to: todayStart };
     }
     if (mode === 'today') {
       return { from: todayStart, to: now.getTime() + 1 };
+    }
+    if (mode === 'all') {
+      // 「全部」= 归档里最早一条记录到此刻，没有记录时退化为今天。
+      (Array.isArray(records) ? records : []).forEach(function (row) {
+        if (row && Number.isFinite(row[0]) && (!earliest || row[0] < earliest)) {
+          earliest = row[0];
+        }
+      });
+      return { from: earliest || todayStart, to: now.getTime() + 1 };
     }
     return { from: new Date(year, month, date - 6).getTime(), to: now.getTime() + 1 };
   }
@@ -241,7 +512,7 @@
   }
 
   /* Time buckets for the trend chart: 24 hours for a single day, one bucket
-     per local day for the 7-day window. */
+     per local day for the 7-day and all-record windows. */
   function bucketsFor(mode, bounds, now) {
     var buckets = [];
     var day;
@@ -265,6 +536,22 @@
       }
       return buckets;
     }
+    if (mode === 'all') {
+      // 全部记录跨天时按自然日分桶；上限防止异常时间戳把图表撑爆。
+      start = new Date(bounds.from);
+      start.setHours(0, 0, 0, 0);
+      while (start.getTime() < bounds.to && buckets.length < 5000) {
+        end = new Date(start);
+        end.setDate(end.getDate() + 1);
+        buckets.push({
+          from: start.getTime(),
+          to: Math.min(end.getTime(), bounds.to),
+          label: (start.getMonth() + 1) + '-' + pad(start.getDate())
+        });
+        start = end;
+      }
+      return buckets;
+    }
     base = new Date(bounds.from);
     base.setHours(0, 0, 0, 0);
     for (hour = 0; hour < 24; hour += 1) {
@@ -282,7 +569,7 @@
   }
 
   function aggregate(data, mode, now, boundsOverride, prices) {
-    var bounds = boundsOverride || boundsFor(mode, now);
+    var bounds = boundsOverride || boundsFor(mode, now, data && data.records);
     var strategies = resolveStrategies(data.strategies);
     var book = Array.isArray(prices) ? prices : [];
     // One price lookup per distinct model name, not per record.
@@ -295,12 +582,28 @@
       output: 0,
       cached: 0,
       removed: 0,
-      // 对话次数 = 独立 session 数；最早/最晚一次请求定位当天工作时段。
+      // 对话次数 = 独立 session 数；最早/最晚按「钟表时刻」取值：
+      // 跨天窗口里比较每条请求的时分秒，最早开始 = 窗口内任意一天最早
+      // 出现的时刻，最晚结束同理，不再取第一条/最后一条请求的时间戳。
       sessions: {},
       sessionCount: 0,
       firstAt: 0,
+      firstTod: -1,
       lastAt: 0,
-      cost: 0,
+      lastTod: -1,
+      // 花费按币种分别累计（国内厂商人民币、OpenAI / Anthropic 美元），
+      // 不做汇率折算；分时模型再单独记高峰 / 低谷，统一价模型记入 flatCost。
+      cost: {},
+      peakCost: {},
+      offPeakCost: {},
+      flatCost: {},
+      // 各档的未命中 / 缓存命中 / 输出 token，仅用于花费口径提示。
+      peakUncached: 0,
+      peakCached: 0,
+      peakOutput: 0,
+      offPeakUncached: 0,
+      offPeakCached: 0,
+      offPeakOutput: 0,
       unpricedRequests: 0,
       unpricedModels: {},
       // Per-scope subtotals: a schema-side saving is not comparable to a
@@ -328,6 +631,14 @@
       var model;
       var price;
       var session;
+      var peak;
+      var cost;
+      var currency;
+      var clock;
+      var tod;
+      var input;
+      var cached;
+      var uncached;
       if (timestamp < bounds.from || timestamp >= bounds.to) return;
 
       result.rows.push(record);
@@ -337,11 +648,30 @@
       result.cached += record[3] || 0;
       result.removed += record[4] || 0;
 
+      peak = isPeakTime(timestamp);
+      input = record[1] || 0;
+      cached = Math.min(record[3] || 0, input);
+      uncached = Math.max(0, input - cached);
+      if (peak) {
+        result.peakUncached += uncached;
+        result.peakCached += cached;
+        result.peakOutput += record[2] || 0;
+      } else {
+        result.offPeakUncached += uncached;
+        result.offPeakCached += cached;
+        result.offPeakOutput += record[2] || 0;
+      }
+
       model = typeof record[6] === 'string' ? record[6] : '';
       if (!(model in priceCache)) priceCache[model] = priceFor(model, book);
       price = priceCache[model];
       if (price) {
-        result.cost += recordCost(record, price);
+        cost = recordCost(record, price, peak);
+        currency = currencyOf(price);
+        addMoney(result.cost, currency, cost);
+        if (price.flat) addMoney(result.flatCost, currency, cost);
+        else if (peak) addMoney(result.peakCost, currency, cost);
+        else addMoney(result.offPeakCost, currency, cost);
       } else {
         result.unpricedRequests += 1;
         result.unpricedModels[model || '未知模型'] =
@@ -350,8 +680,16 @@
 
       session = typeof record[7] === 'string' ? record[7] : '';
       result.sessions[session] = true;
-      if (!result.firstAt || timestamp < result.firstAt) result.firstAt = timestamp;
-      if (timestamp > result.lastAt) result.lastAt = timestamp;
+      clock = new Date(timestamp);
+      tod = clock.getHours() * 3600 + clock.getMinutes() * 60 + clock.getSeconds();
+      if (result.firstTod < 0 || tod < result.firstTod) {
+        result.firstAt = timestamp;
+        result.firstTod = tod;
+      }
+      if (result.lastTod < 0 || tod > result.lastTod) {
+        result.lastAt = timestamp;
+        result.lastTod = tod;
+      }
 
       result.strategies.forEach(function (strategy, index) {
         var row = record[5] && record[5][index];
@@ -407,6 +745,7 @@
           : (rowField(row, 8) || '未关联项目');
       var model = rowField(row, 6);
       var price;
+      var peak = isPeakTime(row[0]);
       var group = groups[key];
       if (!group) {
         group = {
@@ -416,7 +755,7 @@
           output: 0,
           cached: 0,
           removed: 0,
-          cost: 0,
+          cost: {},
           unpriced: 0,
           sessionId: ''
         };
@@ -430,7 +769,7 @@
       group.removed += row[4] || 0;
       if (!(model in priceCache)) priceCache[model] = priceFor(model, book);
       price = priceCache[model];
-      if (price) group.cost += recordCost(row, price);
+      if (price) addMoney(group.cost, currencyOf(price), recordCost(row, price, peak));
       else group.unpriced += 1;
       if (!group.sessionId && rowField(row, 7)) group.sessionId = row[7];
     });
@@ -546,12 +885,25 @@
   }
 
   /* 花费金额：分位以下保留三位，避免小额区间的 ¥0.00 抹掉真实用量。 */
-  function formatMoney(value) {
+  /* 金额按币种带符号展示；混合币种由 formatMoneySum 分别列出。 */
+  function formatMoney(value, currency) {
+    var symbol = CURRENCY_SYMBOLS[currency] || CURRENCY_SYMBOLS.CNY;
     if (!isFinite(value) || value < 0) return '—';
-    if (value === 0) return '¥0';
-    if (value >= 1000) return '¥' + Math.round(value).toLocaleString('en-US');
-    if (value >= 1) return '¥' + value.toFixed(2);
-    return '¥' + value.toFixed(3);
+    if (value === 0) return symbol + '0';
+    if (value >= 1000) return symbol + Math.round(value).toLocaleString('en-US');
+    if (value >= 1) return symbol + value.toFixed(2);
+    return symbol + value.toFixed(3);
+  }
+
+  /* 一个区间的花费可能是多币种：按固定顺序列出，绝不跨币种相加。 */
+  function formatMoneySum(sum) {
+    var keys = ['CNY', 'USD'].filter(function (currency) {
+      return sum && typeof sum[currency] === 'number' && isFinite(sum[currency]);
+    });
+    if (!keys.length) return '—';
+    return keys.map(function (currency) {
+      return formatMoney(sum[currency], currency);
+    }).join(' + ');
   }
 
   /* 最早/最晚工作时间的时分显示；跨天窗口另由调用方给出日期前缀。 */
@@ -608,6 +960,7 @@
     billWeighted: billWeighted,
     CACHE_READ_RATIO: CACHE_READ_RATIO,
     normalizeModel: normalizeModel,
+    isPeakTime: isPeakTime,
     priceFor: priceFor,
     recordCost: recordCost,
     sanitizePrices: sanitizePrices,
@@ -620,6 +973,10 @@
     formatHour: formatHour,
     formatDateClock: formatDateClock,
     formatMoney: formatMoney,
+    formatMoneySum: formatMoneySum,
+    priceMode: priceMode,
+    currencyOf: currencyOf,
+    convertPrices: convertPrices,
     loadData: loadData
   };
 
@@ -672,6 +1029,8 @@
   var priceUnpricedChips = document.getElementById('priceUnpricedChips');
   var priceAdd = document.getElementById('priceAdd');
   var priceReset = document.getElementById('priceReset');
+  var priceCurrency = document.getElementById('priceCurrency');
+  var priceFx = document.getElementById('priceFx');
   var costSettings = document.getElementById('costSettings');
 
   var SVG_NS = 'http://www.w3.org/2000/svg';
@@ -695,6 +1054,9 @@
     // 本地价格簿：只在浏览器生效，改动后花费整体重算。
     prices: loadPrices(),
     priceRevision: 0,
+    // 计算币种（默认人民币）与美元汇率，改动后花费按新口径重算。
+    displayCurrency: loadDisplayCurrency(),
+    fxRate: loadFxRate(),
     lastResult: null
   };
 
@@ -707,12 +1069,13 @@
   }
 
   /* Trend chart: input/output stacked bars per hour (single day) or per day
-     (7-day window). Clicking a bucket narrows the metrics and breakdown to it;
-     the chart itself keeps showing the full window. */
+     (7-day / all-record windows). Clicking a bucket narrows the metrics and
+     breakdown to it; the chart itself keeps showing the full window. */
   function renderTrend(totals) {
     var width = 100;
     var height = 40;
     var max = 0;
+    var perDay = state.mode === 'last7' || state.mode === 'all';
     var focusFrom = state.focusBucket ? state.focusBucket.from : null;
     var count = totals.length;
     var slot;
@@ -808,7 +1171,7 @@
     );
     if (trendCaption) {
       trendCaption.textContent = max > 0
-        ? '峰值 ' + formatCompact(max) + ' token / ' + (state.mode === 'last7' ? '日' : '时')
+        ? '峰值 ' + formatCompact(max) + ' token / ' + (perDay ? '日' : '时')
         : '该区间没有记录';
     }
   }
@@ -884,12 +1247,12 @@
   function costCell(group) {
     var cell = document.createElement('td');
     cell.className = 'num';
-    if (!(group.cost > 0) && group.unpriced > 0) {
+    if (!hasMoney(group.cost) && group.unpriced > 0) {
       cell.textContent = '—';
       cell.title = group.unpriced + ' 次请求未配置价格';
       return cell;
     }
-    cell.textContent = formatMoney(group.cost) + (group.unpriced > 0 ? '*' : '');
+    cell.textContent = formatMoneySum(group.cost) + (group.unpriced > 0 ? '*' : '');
     cell.title = '按本地价格设置估算' +
       (group.unpriced > 0 ? '；另有 ' + group.unpriced + ' 次请求未配置价格，未计入' : '');
     return cell;
@@ -951,13 +1314,18 @@
     return row;
   }
 
+  /* 计算用的价目：按「计算币种」把外币价目折算过来，配置本身保留原币。 */
+  function displayPrices() {
+    return convertPrices(state.prices, state.displayCurrency, state.fxRate);
+  }
+
   function renderBreakdown(result) {
     var groups;
     var totalInput;
     var limit;
     var index;
     if (!breakdownRows) return;
-    groups = dimensionRows(result.rows, state.dimension, state.prices);
+    groups = dimensionRows(result.rows, state.dimension, displayPrices());
     breakdownRows.textContent = '';
     if (!groups.length) {
       if (breakdownEmpty) {
@@ -1003,13 +1371,22 @@
   }
 
   function countMatches(entry, result) {
-    if (!result || !entry) return 0;
-    return (result.rows || []).reduce(function (total, row) {
-      return total + (priceFor(rowField(row, 6), [entry]) ? 1 : 0);
-    }, 0);
+    var counts = { total: 0, peak: 0, off: 0 };
+    if (!result || !entry) return counts;
+    (result.rows || []).forEach(function (row) {
+      if (!priceFor(rowField(row, 6), [entry])) return;
+      counts.total += 1;
+      if (isPeakTime(row[0])) counts.peak += 1;
+      else counts.off += 1;
+    });
+    return counts;
   }
 
-  function priceInput(label, value, index, field) {
+  function tierName(tier) {
+    return tier === 'peak' ? '高峰时段' : tier === 'offPeak' ? '低谷时段' : '不分时段';
+  }
+
+  function priceInput(label, value, index, tier, field, unit) {
     var wrap = document.createElement('label');
     var text = document.createElement('span');
     var input = document.createElement('input');
@@ -1020,15 +1397,93 @@
     input.step = '0.01';
     input.inputMode = 'decimal';
     input.value = String(value);
-    input.setAttribute('aria-label', label + '单价（元 / 百万 token）');
+    input.setAttribute(
+      'aria-label',
+      label + '单价（' + unit + ' / 百万 token，' + tierName(tier) + '）'
+    );
     input.addEventListener('input', function () {
       var next = Number(input.value);
-      state.prices[index][field] = isFinite(next) && next >= 0 ? next : 0;
+      state.prices[index][tier][field] = isFinite(next) && next >= 0 ? next : 0;
       commitPrices();
     });
     wrap.appendChild(text);
     wrap.appendChild(input);
     return wrap;
+  }
+
+  function buildPriceTier(entry, index, tier, label, hint, unit) {
+    var section = document.createElement('div');
+    var title = document.createElement('p');
+    var fields = document.createElement('div');
+    section.className = 'price-tier';
+    title.className = 'price-tier-label';
+    title.textContent = label;
+    title.title = hint;
+    fields.className = 'price-fields';
+    fields.appendChild(priceInput('输入未命中', entry[tier].input, index, tier, 'input', unit));
+    fields.appendChild(priceInput('缓存命中', entry[tier].cacheRead, index, tier, 'cacheRead', unit));
+    fields.appendChild(priceInput('输出', entry[tier].output, index, tier, 'output', unit));
+    section.appendChild(title);
+    section.appendChild(fields);
+    return section;
+  }
+
+  function priceSelect(label, options, value, onChange) {
+    var select = document.createElement('select');
+    var field = document.createElement('label');
+    var text = document.createElement('span');
+    field.className = 'price-field';
+    text.textContent = label;
+    select.className = 'price-select';
+    options.forEach(function (option) {
+      var node = document.createElement('option');
+      node.value = option[0];
+      node.textContent = option[1];
+      select.appendChild(node);
+    });
+    select.value = value;
+    select.addEventListener('change', function () {
+      onChange(select.value);
+    });
+    field.appendChild(text);
+    field.appendChild(select);
+    return field;
+  }
+
+  /* 币种与计价形态是每个条目的属性：厂商未必都有高峰 / 低谷两档。 */
+  function buildPriceControls(entry, index) {
+    var controls = document.createElement('div');
+    controls.className = 'price-controls';
+    controls.appendChild(priceSelect(
+      '币种',
+      [['CNY', '人民币 ¥'], ['USD', '美元 $']],
+      entry.currency,
+      function (value) {
+        state.prices[index].currency = value;
+        commitPrices();
+        renderPriceRows();
+      }
+    ));
+    controls.appendChild(priceSelect(
+      '计价方式',
+      [['tiered', '高峰 / 低谷两档'], ['flat', '统一价（不分时段）']],
+      priceMode(entry),
+      function (value) {
+        var target = state.prices[index];
+        if (value === 'flat') {
+          target.flat = target.flat ? normalizeRate(target.flat) : normalizeRate(target.peak);
+          delete target.peak;
+          delete target.offPeak;
+        } else {
+          target.peak = target.peak ? normalizeRate(target.peak) : normalizeRate(target.flat);
+          target.offPeak = target.offPeak ? normalizeRate(target.offPeak) : halfRate(target.peak);
+          delete target.flat;
+        }
+        commitPrices();
+        renderPriceRows();
+      }
+    ));
+    return controls;
   }
 
   function buildPriceRow(entry, index) {
@@ -1037,7 +1492,6 @@
     var name = document.createElement('input');
     var count = document.createElement('span');
     var remove = document.createElement('button');
-    var fields = document.createElement('div');
 
     row.className = 'price-row';
     head.className = 'price-row-head';
@@ -1074,12 +1528,24 @@
     head.appendChild(count);
     head.appendChild(remove);
     row.appendChild(head);
+    row.appendChild(buildPriceControls(entry, index));
 
-    fields.className = 'price-fields';
-    fields.appendChild(priceInput('输入未命中', entry.input, index, 'input'));
-    fields.appendChild(priceInput('缓存命中', entry.cacheRead, index, 'cacheRead'));
-    fields.appendChild(priceInput('输出', entry.output, index, 'output'));
-    row.appendChild(fields);
+    var unit = entry.currency === 'USD' ? '美元' : '元';
+    if (priceMode(entry) === 'flat') {
+      row.appendChild(buildPriceTier(
+        entry, index, 'flat', '统一价 · 不分时段',
+        '厂商只公布一档价格，所有请求按统一价结算', unit
+      ));
+    } else {
+      row.appendChild(buildPriceTier(
+        entry, index, 'peak', '高峰时段',
+        '北京时间周一至周五 9:00-12:00、14:00-18:00（不含法定节假日）', unit
+      ));
+      row.appendChild(buildPriceTier(
+        entry, index, 'offPeak', '低谷时段',
+        '高峰以外的全部时间，含周末与法定节假日全天', unit
+      ));
+    }
     return row;
   }
 
@@ -1090,7 +1556,7 @@
     if (!state.prices.length) {
       empty = document.createElement('p');
       empty.className = 'price-empty';
-      empty.textContent = '还没有价格条目。点「添加模型」新建，或「恢复默认」载入 DeepSeek V4.1 Flash。';
+      empty.textContent = '还没有价格条目。点「添加模型」新建，或「恢复默认」载入内置官方价目。';
       priceRows.appendChild(empty);
       return;
     }
@@ -1106,9 +1572,14 @@
     var nodes = priceRows.querySelectorAll('.price-count');
     Array.prototype.forEach.call(nodes, function (node) {
       var entry = state.prices[Number(node.getAttribute('data-index'))];
-      var hits = entry ? countMatches(entry, state.lastResult) : 0;
-      node.textContent = hits > 0 ? '本区间 ' + hits + ' 次' : '本区间 0 次';
-      node.title = '当前统计区间内命中该价格的请求数';
+      var hits = countMatches(entry, state.lastResult);
+      var flat = priceMode(entry) === 'flat';
+      node.textContent = hits.total > 0
+        ? (flat ? '本区间 ' + hits.total + ' 次' : '高峰 ' + hits.peak + ' · 低谷 ' + hits.off)
+        : '本区间 0 次';
+      node.title = flat
+        ? '当前统计区间内命中该价格的请求数（统一价）'
+        : '当前统计区间内命中该价格的请求数（按请求时间分档）';
     });
   }
 
@@ -1140,9 +1611,8 @@
         state.prices.push({
           id: 'model-' + (normalizeModel(modelName) || Date.now()),
           match: modelName,
-          input: 0,
-          cacheRead: 0,
-          output: 0
+          currency: 'CNY',
+          flat: { input: 0, cacheRead: 0, output: 0 }
         });
         savePrices(state.prices);
         state.priceRevision += 1;
@@ -1162,6 +1632,8 @@
 
   function openPrice() {
     if (!pricePanel) return;
+    if (priceCurrency) priceCurrency.value = state.displayCurrency;
+    if (priceFx) priceFx.value = String(state.fxRate);
     renderPriceRows();
     renderPriceUnpriced();
     pricePanel.hidden = false;
@@ -1716,17 +2188,18 @@
     // force layout, and a silent refresh usually changes nothing.
     syncSegmentThumb();
 
-    var bounds = boundsFor(state.mode, state.now);
+    var bounds = boundsFor(state.mode, state.now, state.data.records);
     var focus = state.focusBucket;
     var focusBounds = focus ? { from: focus.from, to: focus.to } : null;
-    var result = aggregate(state.data, state.mode, state.now, focusBounds || bounds, state.prices);
+    var prices = displayPrices();
+    var result = aggregate(state.data, state.mode, state.now, focusBounds || bounds, prices);
     var previous = state.compare
       ? aggregate(
         state.data,
         state.mode,
         state.now,
         previousBounds(focusBounds || bounds),
-        state.prices
+        prices
       )
       : null;
     state.lastResult = result;
@@ -1827,22 +2300,65 @@
     }
   }
 
+  /* 有外币价目时统一说明折算口径，没有则不提。 */
+  function fxTitleNote() {
+    var hasForeign = (state.prices || []).some(function (entry) {
+      return currencyOf(entry) !== state.displayCurrency;
+    });
+    if (!hasForeign) return '全部价目与计算币种一致，未做汇率折算。';
+    return '外币价目按 1 美元 = ' + state.fxRate + ' 元折算成' +
+      (state.displayCurrency === 'CNY' ? '人民币' : '美元') + '计算。';
+  }
+
+  /* 花费口径提示：把缓存命中与未命中输入分开列出来，方便核对单价。 */
+  function costBreakdownTitle(result) {
+    var parts = ['未命中输入 × 输入价 + 缓存命中 × 缓存价 + 输出 × 输出价。'];
+    if (hasMoney(result.peakCost) || hasMoney(result.offPeakCost)) {
+      parts.push('分时模型 高峰：未命中 ' + formatCompact(result.peakUncached) +
+        ' / 缓存 ' + formatCompact(result.peakCached) +
+        ' / 输出 ' + formatCompact(result.peakOutput) + '；' +
+        ' 低谷：未命中 ' + formatCompact(result.offPeakUncached) +
+        ' / 缓存 ' + formatCompact(result.offPeakCached) +
+        ' / 输出 ' + formatCompact(result.offPeakOutput) + '。');
+    }
+    if (hasMoney(result.flatCost)) {
+      parts.push('统一价模型不分时段，按单一价目结算。');
+    }
+    parts.push(fxTitleNote());
+    return parts.join('');
+  }
+
   /* 第二组指标：对话次数、最早/最晚工作时间、预估花费。 */
   function renderRhythm(result, hasData) {
     var windowWord = state.mode === 'today'
       ? '当天'
-      : state.mode === 'yesterday' ? '昨天' : '区间';
+      : state.mode === 'yesterday'
+        ? '昨天'
+        : state.mode === 'all' ? '全部记录' : '最近 7 天';
     var unpriced = result.unpricedRequests;
     var costText = '—';
-    var costTextNote = '按价格设置估算 · 元';
+    var costTextNote = '按官方价目估算';
+    var costNode;
+    var costParts;
 
     if (hasData) {
       if (result.requests > 0 && unpriced === result.requests) costText = '未定价';
-      else costText = formatMoney(result.cost);
+      else costText = formatMoneySum(result.cost);
       if (unpriced > 0 && unpriced < result.requests) {
         costTextNote = '按价格设置估算 · ' + unpriced + ' 次未定价';
       } else if (unpriced > 0) {
         costTextNote = '点「调整价格」补全单价';
+      } else {
+        costParts = [];
+        if (hasMoney(result.peakCost) || hasMoney(result.offPeakCost)) {
+          costParts.push('高峰 ' + formatMoneySum(result.peakCost) +
+            ' · 低谷 ' + formatMoneySum(result.offPeakCost));
+        }
+        if (hasMoney(result.flatCost)) {
+          costParts.push('统一价 ' + formatMoneySum(result.flatCost));
+        }
+        if (costParts.length) costTextNote = costParts.join(' · ');
+        costTextNote += ' · ' + fxTitleNote();
       }
     }
 
@@ -1850,9 +2366,16 @@
     setMetric('mFirst', hasData && result.firstAt ? formatHour(result.firstAt) : '—');
     setMetric('mLast', hasData && result.lastAt ? formatHour(result.lastAt) : '—');
     setMetric('mCost', costText);
+    costNode = document.getElementById('mCost');
+    if (costNode) {
+      // 多币种金额更长，单独收小字号避免撑破指标格。
+      costNode.classList.toggle('is-long', costText.length > 7);
+      if (hasData) costNode.title = costBreakdownTitle(result);
+      else costNode.removeAttribute('title');
+    }
     setNote(sessionsNote, hasData ? '区间 ' + result.requests + ' 次请求' : '独立会话数');
-    setNote(firstNote, windowWord + '首次请求');
-    setNote(lastNote, windowWord + '最后一次请求');
+    setNote(firstNote, windowWord + '最早请求时刻');
+    setNote(lastNote, windowWord + '最晚请求时刻');
     setNote(costNote, costTextNote);
     setClockTitle('mFirst', result.firstAt, hasData);
     setClockTitle('mLast', result.lastAt, hasData);
@@ -2028,9 +2551,8 @@
       state.prices.push({
         id: 'model-' + Date.now(),
         match: '',
-        input: 0,
-        cacheRead: 0,
-        output: 0
+        currency: 'CNY',
+        flat: { input: 0, cacheRead: 0, output: 0 }
       });
       commitPrices();
       renderPriceRows();
@@ -2046,6 +2568,23 @@
       renderPriceRows();
       renderPriceUnpriced();
       render();
+    });
+  }
+  if (priceCurrency) {
+    priceCurrency.addEventListener('change', function () {
+      state.displayCurrency = priceCurrency.value === 'USD' ? 'USD' : 'CNY';
+      saveCurrencyPreference(state.displayCurrency, state.fxRate);
+      commitPrices();
+    });
+  }
+  if (priceFx) {
+    priceFx.addEventListener('input', function () {
+      var next = Number(priceFx.value);
+      // 空值或 0 视为还没填好，沿用旧汇率，不触发重算。
+      if (!isFinite(next) || next <= 0) return;
+      state.fxRate = next;
+      saveCurrencyPreference(state.displayCurrency, state.fxRate);
+      commitPrices();
     });
   }
   document.addEventListener('keydown', function (event) {

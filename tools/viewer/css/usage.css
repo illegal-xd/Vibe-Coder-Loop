@@ -1468,6 +1468,13 @@
   font-size: 28px;
 }
 
+/* 多币种花费（¥… + $…）比单个金额长，缩小一号。 */
+.metric-value.is-long {
+  font-size: 21px;
+  letter-spacing: -0.02em;
+  white-space: nowrap;
+}
+
 .metric-link {
   margin: 6px 0 0;
   padding: 0;
@@ -1486,6 +1493,10 @@
 @media (max-width: 640px) {
   .metric-value.is-small {
     font-size: 24px;
+  }
+
+  .metric-value.is-long {
+    font-size: 18px;
   }
 }
 
@@ -1643,11 +1654,79 @@
   color: var(--red);
 }
 
+/* 计算币种与汇率：抽屉顶部的全局设置 */
+.price-config {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  margin: 0 0 12px;
+}
+
+.price-config input {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  padding: 0 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.price-config input:focus-visible,
+.price-config .price-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.price-controls {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.price-select {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  padding: 0 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  font-size: 12px;
+}
+
+.price-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.price-tier {
+  margin-top: 10px;
+}
+
+.price-tier + .price-tier {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+
+.price-tier-label {
+  margin: 0 0 4px;
+  color: var(--text-faint);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+}
+
 .price-fields {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
-  margin-top: 8px;
 }
 
 .price-field {

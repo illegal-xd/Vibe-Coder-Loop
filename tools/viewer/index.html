@@ -9,7 +9,7 @@
 <title>Vibe Kernel · Token 用量</title>
 <link rel="stylesheet" href="css/base.css?v=20261123-11">
 <link rel="stylesheet" href="css/timeline.css?v=20261123-11">
-<link rel="stylesheet" href="css/usage.css?v=20261212-3">
+<link rel="stylesheet" href="css/usage.css?v=20261213-4">
 <link rel="stylesheet" href="css/memory.css?v=20261123-11">
 </head>
 <body>
@@ -286,6 +286,7 @@
               <button type="button" data-range="yesterday">昨天</button>
               <button type="button" class="is-active" data-range="today" aria-pressed="true">今天</button>
               <button type="button" data-range="last7">最近 7 天</button>
+              <button type="button" data-range="all">全部</button>
             </div>
             <button type="button" class="chip-toggle" id="compareToggle" aria-pressed="false"
                     title="与上一个等长区间对比">对比上一区间</button>
@@ -348,12 +349,12 @@
           <div class="metric">
             <p class="metric-label">最早开始</p>
             <p class="metric-value is-small" id="mFirst">—</p>
-            <p class="metric-note" id="mFirstNote">当天首次请求</p>
+            <p class="metric-note" id="mFirstNote">当天最早请求时刻</p>
           </div>
           <div class="metric">
             <p class="metric-label">最晚结束</p>
             <p class="metric-value is-small" id="mLast">—</p>
-            <p class="metric-note" id="mLastNote">当天最后一次请求</p>
+            <p class="metric-note" id="mLastNote">当天最晚请求时刻</p>
           </div>
           <div class="metric">
             <p class="metric-label">花费</p>
@@ -439,7 +440,7 @@
 
         <footer class="foot">
           <p class="footnote">
-            仅列出本区间产生候选或裁剪的策略，并按提示词区域分组：标「每请求」的是每次请求都会重复生效的前缀折扣（正面为每请求均值，占比按占输入计算），标「区间累计」的是事件型裁剪（占比在同组内计算），两组不共享分母。扫描 / 合格 / 候选 / 标记为每请求均值。贡献均为估算 token（字符加权），顶部另给出按缓存读 0.1× 折算的账单口径近似值；两者都不等于实际账单。点击卡片可翻转查看明细。「预估花费」按本地价格设置（元 / 百万 token，缓存命中单独计价）估算，不写回归档，也不等于实际账单。
+            仅列出本区间产生候选或裁剪的策略，并按提示词区域分组：标「每请求」的是每次请求都会重复生效的前缀折扣（正面为每请求均值，占比按占输入计算），标「区间累计」的是事件型裁剪（占比在同组内计算），两组不共享分母。扫描 / 合格 / 候选 / 标记为每请求均值。贡献均为估算 token（字符加权），顶部另给出按缓存读 0.1× 折算的账单口径近似值；两者都不等于实际账单。点击卡片可翻转查看明细。「预估花费」按本地价格设置（元 / 百万 token，区分高峰 / 低谷，缓存命中单独计价）估算，不写回归档，也不等于实际账单。
           </p>
           <p class="snapshot" id="snapshot" aria-live="polite"></p>
         </footer>
@@ -460,9 +461,25 @@
     <button type="button" class="price-close" id="priceClose" aria-label="关闭价格设置">×</button>
   </div>
   <p class="price-note">
-    单价为「元 / 百万 token」。按模型名包含匹配，可用逗号分隔多个别名（如 deepseek-flash）。
-    只保存在本机浏览器，不写回用量归档。
+    单价来自各厂商官方价目卡（默认值抓取于 2026-12），条目保留厂商原币：国内模型为元、OpenAI / Anthropic 为美元。
+    计算金额时按下面的「计算币种」与汇率折算成同一币种。按模型名包含匹配，可用逗号分隔多个别名（如 deepseek-flash）。
+    只有分时计价的模型才需要高峰 / 低谷两档：北京时间周一至周五 9:00-12:00、14:00-18:00（不含法定节假日）为高峰，
+    其余时间为低谷；统一价模型不分时段。只保存在本机浏览器，不写回用量归档。
   </p>
+  <section class="price-config" aria-label="计算币种与汇率">
+    <label class="price-field" for="priceCurrency">
+      <span>计算币种</span>
+      <select id="priceCurrency" class="price-select">
+        <option value="CNY">人民币 ¥</option>
+        <option value="USD">美元 $</option>
+      </select>
+    </label>
+    <label class="price-field" for="priceFx">
+      <span>1 美元折算（元）</span>
+      <input id="priceFx" type="number" min="0" step="0.0001" inputmode="decimal"
+             title="美元价目换算成人民币的汇率，按当日汇率填写">
+    </label>
+  </section>
   <div class="price-rows" id="priceRows"></div>
   <div class="price-unpriced" id="priceUnpriced" hidden>
     <p class="price-sub">本区间未定价模型</p>
@@ -537,7 +554,7 @@
 </div>
 
 <script src="js/timeline.js?v=20261123-11"></script>
-<script src="js/usage.js?v=20261212-3"></script>
+<script src="js/usage.js?v=20261213-5"></script>
 <script src="js/memory.js?v=20261123-11"></script>
 <script src="js/app.js?v=20261123-11"></script>
 </body>
