@@ -36,6 +36,9 @@ assert_rc 0 "$?" 'core check-protocol 一致'
 "$PY" -m runtime.core check-protocol >/dev/null 2>&1
 assert_rc 0 "$?" '文档入口 python3 -m runtime.core 可用'
 
+"$PY" -m runtime.core stage-audit >/dev/null 2>&1
+assert_rc 0 "$?" '阶段价值契约 stage-audit 一致'
+
 "$PY" -m unittest discover -s tests -t . -q >/dev/null 2>&1
 assert_rc 0 "$?" 'tests/core 全量通过'
 

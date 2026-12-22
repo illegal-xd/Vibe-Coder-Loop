@@ -24,15 +24,25 @@ from .checkpoint import (
 )
 from .core import ExecResult, WorkflowCore
 from .protocol import check_protocol
+from .spec import SpecError, check as check_spec
+from .verify import (
+    ProfileError,
+    VerifyProfile,
+    evidence_from_file,
+    repo_name,
+    resolve_profile,
+    run_profile,
+)
+from .stages import ContractError, audit as audit_stages, load_contract
 from .state_parse import ParseQuality, SubsetParseError, parse_subset, scan_flat_scalars
-from .state_machine import STATE_LABELS, ExitChecklist
+from .state_machine import LEGAL_TRANSITIONS, STATE_LABELS, ExitChecklist
 
 
 def _emit(data: Any, *, pretty: bool = False) -> None:
     if pretty:
-        print(json.dumps(data, ensure_ascii=True, indent=2))
+        print(json.dumps(data, ensure_ascii=False, indent=2))
     else:
-        print(json.dumps(data, ensure_ascii=True, separators=(",", ":")))
+        print(json.dumps(data, ensure_ascii=False, separators=(",", ":")))
 
 
 def _error(code: str, fact: str, *, action: str | None = None) -> dict[str, Any]:
@@ -86,6 +96,75 @@ def _read_json_arg(inline: str | None, file: str | None) -> Any:
 def cmd_check_protocol(args: argparse.Namespace) -> int:
     report = check_protocol()
     _emit(report.to_dict(), pretty=args.pretty)
+    return 0 if report.ok else 3
+
+
+def cmd_spec_check(args: argparse.Namespace) -> int:
+    """Requirement Card 校验：每条验收标准一种验证方式；可选证据覆盖。"""
+    evidence = args.evidence_file or args.evidence
+    try:
+        result = check_spec(args.file, evidence_path=evidence)
+    except SpecError as exc:
+        _emit(_error(vc_codes.SPEC_CARD_INVALID, str(exc)), pretty=args.pretty)
+        return 4
+    data = result.to_dict()
+    if not result.report.ok:
+        detail = list(result.report.invalid) + list(result.report.missing_evidence) + list(result.evidence_problems)
+        data.update(
+            vc_codes.make_code(
+                vc_codes.SPEC_CARD_INVALID,
+                f"需求卡不通过（{len(detail)} 项）: " + "; ".join(detail[:3]),
+            ).to_dict()
+        )
+    _emit(data, pretty=args.pretty)
+    return 0 if result.report.ok else 3
+
+
+def _default_skill_dir() -> Path:
+    return Path(__file__).resolve().parents[2] / "skills" / "vibe-coder-loop"
+
+
+def cmd_stage_audit(args: argparse.Namespace) -> int:
+    """阶段价值契约审计：产物有无消费者 / 重复劳动归属 / 阶段可达性。"""
+    path = Path(args.file) if args.file else _default_skill_dir() / "stage_contract.json"
+    try:
+        contract = load_contract(path)
+    except ContractError as exc:
+        data = _error(vc_codes.STAGE_CONTRACT_DRIFT, f"契约不可用: {exc}")
+        _emit(data, pretty=args.pretty)
+        return 3
+
+    legal: dict[str, set[str]] = {code: set(targets) for code, targets in LEGAL_TRANSITIONS.items()}
+    for code in legal:
+        legal[code].add("S14")  # 升级弧：任何阶段都可进 S14
+
+    level_stages: list[str] = []
+    plan_path = Path(args.load_plan) if args.load_plan else path.parent / "load_plan.json"
+    if plan_path.exists():
+        try:
+            plan = json.loads(plan_path.read_text(encoding="utf-8"))
+            raw_levels = plan.get("level_stages") or {}
+            for stages in raw_levels.values():
+                if isinstance(stages, list):
+                    level_stages.extend(str(item) for item in stages)
+        except (OSError, json.JSONDecodeError, AttributeError, TypeError):
+            # 加载计划不可解析时不阻断契约审计（PROTOCOL 域另有 check-protocol 负责）
+            pass
+
+    report = audit_stages(
+        contract,
+        legal_transitions=legal,
+        level_stages=level_stages or None,
+    )
+    data = report.to_dict()
+    if not report.ok:
+        data.update(
+            vc_codes.make_code(
+                vc_codes.STAGE_CONTRACT_DRIFT,
+                f"{len(report.drifts)} 处契约问题（契约: {contract.path}）",
+            ).to_dict()
+        )
+    _emit(data, pretty=args.pretty)
     return 0 if report.ok else 3
 
 
@@ -300,6 +379,28 @@ def cmd_load(args: argparse.Namespace) -> int:
     return 0
 
 
+
+def _memory_verify_value(core) -> str | None:
+    try:
+        entry = core.store.memory.get(f"project:verify:{repo_name(core.resolved.project_root)}")
+    except Exception:  # 记忆后端不可用不阻断验证（画像仍可来自文件）
+        return None
+    return getattr(entry, "value", None) if entry is not None else None
+
+
+def _resolve_verify(core, args) -> tuple[VerifyProfile | None, str]:
+    try:
+        profile = resolve_profile(
+            core.resolved.project_root,
+            explicit_file=args.profile_file,
+            explicit_json=args.profile,
+            memory_value=_memory_verify_value(core),
+        )
+    except ProfileError as exc:
+        return None, str(exc)
+    return profile, ""
+
+
 def cmd_transition(args: argparse.Namespace) -> int:
     try:
         core = _core(args)
@@ -316,6 +417,49 @@ def cmd_transition(args: argparse.Namespace) -> int:
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
         _emit(_error(vc_codes.INVALID_ARGUMENT, f"exit_checklist 解析失败: {exc}"), pretty=args.pretty)
         return 4
+    state = core.get_state()
+    s9_exit = state.phase.startswith("S9") and args.to == "S10"
+    verify_required = bool(s9_exit and state.level >= 1)
+
+    evidence: dict | None = None
+    profile = None
+    if args.verify or args.profile or args.profile_file or verify_required:
+        profile, profile_error = _resolve_verify(core, args)
+        if profile_error:
+            _emit(_error(vc_codes.VERIFY_PROFILE_MISSING, profile_error), pretty=args.pretty)
+            return 4
+    if args.verify_file:
+        try:
+            evidence = evidence_from_file(args.verify_file)
+        except ProfileError as exc:
+            _emit(_error(vc_codes.VERIFY_FAILED, str(exc)), pretty=args.pretty)
+            return 4
+    elif args.verify or (verify_required and profile is not None):
+        if profile is None:
+            _emit(
+                _error(
+                    vc_codes.VERIFY_PROFILE_MISSING,
+                    "S9→S10 需要 verify 画像（.vibe-kernel/verify.json 或 project:verify:<repo> 记忆）",
+                ),
+                pretty=args.pretty,
+            )
+            return 4
+        evidence = run_profile(
+            profile,
+            cwd=core.resolved.project_root,
+            loop=state.loop,
+            stage="S9",
+            timeout_override_ms=args.verify_timeout,
+        )
+        if not evidence.get("ok"):
+            payload = _error(
+                vc_codes.VERIFY_FAILED,
+                "验证未通过: " + ", ".join(evidence.get("failed") or []),
+            )
+            payload["verify"] = evidence
+            _emit(payload, pretty=args.pretty)
+            return 4
+
     result = core.transition(
         args.to,
         loop=args.loop,
@@ -331,9 +475,49 @@ def cmd_transition(args: argparse.Namespace) -> int:
             else [item for item in args.plan_files.split(",") if item]
         ),
         vc_violation=args.vc_violation,
+        verify_evidence=evidence,
+        verify_required=bool(verify_required and profile is not None),
     )
-    _emit(result.to_dict(), pretty=args.pretty)
+    payload = result.to_dict()
+    if evidence is not None:
+        payload["verify"] = {"ok": evidence.get("ok"), "failed": evidence.get("failed") or []}
+    elif s9_exit and state.level >= 1 and profile is None:
+        # 无画像 → 门禁不适用；显式告警，避免「没跑验证」被当成「验证通过」
+        payload["verify_warning"] = "unverified: no_profile（本轮只允许声明 lint/build，禁止声称测试通过）"
+    _emit(payload, pretty=args.pretty)
     return _result_exit(result)
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    """只读执行 verify 画像并输出证据（不写 Checkpoint）；失败 exit 4。"""
+    try:
+        core = _core(args)
+    except CheckpointError as exc:
+        _emit(_error(exc.code, str(exc)), pretty=args.pretty)
+        return 4
+    profile, profile_error = _resolve_verify(core, args)
+    if profile_error:
+        _emit(_error(vc_codes.VERIFY_PROFILE_MISSING, profile_error), pretty=args.pretty)
+        return 4
+    if profile is None:
+        _emit(
+            _error(
+                vc_codes.VERIFY_PROFILE_MISSING,
+                "未找到 verify 画像（.vibe-kernel/verify.json / project:verify:<repo> / --profile-file）",
+            ),
+            pretty=args.pretty,
+        )
+        return 4
+    state = core.get_state()
+    evidence = run_profile(
+        profile,
+        cwd=core.resolved.project_root,
+        loop=state.loop,
+        stage="S9",
+        timeout_override_ms=args.verify_timeout,
+    )
+    _emit(evidence, pretty=args.pretty)
+    return 0 if evidence.get("ok") else 4
 
 
 def cmd_snapshot(args: argparse.Namespace) -> int:
@@ -396,6 +580,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--pretty", action="store_true")
     p.set_defaults(func=cmd_check_protocol)
 
+    p = sub.add_parser("spec-check", help="Requirement Card 校验（每条验收标准一种验证方式）")
+    p.add_argument("--file", required=True, help="需求卡 Markdown 路径")
+    p.add_argument("--evidence", default=None, help="证据 JSON 字符串 {AC1: ...}")
+    p.add_argument("--evidence-file", default=None, help="证据 JSON 文件")
+    p.add_argument("--pretty", action="store_true")
+    p.set_defaults(func=cmd_spec_check)
+
+    p = sub.add_parser("stage-audit", help="阶段价值契约审计（产物消费者/重复劳动/可达性）")
+    p.add_argument("--file", default=None, help="契约文件（默认 Skill 根 stage_contract.json）")
+    p.add_argument("--load-plan", default=None, help="加载计划（默认契约同目录 load_plan.json）")
+    p.add_argument("--pretty", action="store_true")
+    p.set_defaults(func=cmd_stage_audit)
+
     p = sub.add_parser("state", help="状态文件操作")
     state_sub = p.add_subparsers(dest="state_command", required=True)
     check = state_sub.add_parser("check", help="校验状态文件语法 + schema")
@@ -435,7 +632,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--checklist-file", default=None, help="ExitChecklist JSON 文件")
     p.add_argument("--plan-files", default=None, help="逗号分隔的计划文件集合")
     p.add_argument("--vc-violation", default="")
+    p.add_argument("--verify", action="store_true", help="先执行 verify 画像并记录证据（S9→S10 强制）")
+    p.add_argument("--verify-file", default=None, help="已有验证证据 JSON（免重复执行）")
+    p.add_argument("--profile", default=None, help="verify 画像 JSON 字符串")
+    p.add_argument("--profile-file", default=None, help="verify 画像文件")
+    p.add_argument("--verify-timeout", type=int, default=None, help="单条验证命令超时（毫秒）")
     p.set_defaults(import_legacy=False, func=cmd_transition)
+
+    p = sub.add_parser("verify", help="只读执行 verify 画像并输出证据（不写状态）")
+    add_common(p)
+    p.add_argument("--profile", default=None, help="verify 画像 JSON 字符串")
+    p.add_argument("--profile-file", default=None, help="verify 画像文件")
+    p.add_argument("--verify-timeout", type=int, default=None, help="单条命令超时（毫秒）")
+    p.set_defaults(import_legacy=False, func=cmd_verify)
 
     p = sub.add_parser("snapshot-task-zone", help="TASK 区快照")
     add_common(p)

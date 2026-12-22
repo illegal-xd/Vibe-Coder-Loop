@@ -12,7 +12,7 @@ import re
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable, Literal
+from typing import Any, Iterable, Literal, Mapping
 
 from . import vc_codes
 from .checkpoint import (
@@ -455,6 +455,8 @@ def transition(
     plan_files: list[str] | None = None,
     vc_violation: str = "",
     loop_max_override: int | None = None,
+    verify_evidence: Mapping[str, Any] | None = None,
+    verify_required: bool = False,
 ) -> TransitionResult:
     if isinstance(exit_checklist, dict):
         exit_checklist = ExitChecklist.from_dict(exit_checklist)
@@ -599,6 +601,66 @@ def transition(
             current_code=current_code,
             to_code=target,
         )
+
+    # 3b. 验证证据门禁（S9 → S10）：项目声明了 verify 画像时，必须由机器跑绿。
+    # 证据由 runtime.core.verify 产生；schema/project/loop/checks 缺一不可，
+    # `ok` 必须是布尔 True（不是真值字符串），每条 check 必须 ok=True 且 exit_code=0。
+    if verify_required and current_code == "S9" and target == "S10":
+        provided = verify_evidence if verify_evidence is not None else snapshot.fields.get("_verify")
+        if not isinstance(provided, Mapping):
+            return _fail(
+                vc_codes.VERIFY_FAILED,
+                "S9→S10 缺少机器验证证据：项目声明了 verify 画像，Agent 不得自报测试通过",
+                snapshot,
+                current_code=current_code,
+                to_code=target,
+                action="运行 core transition --verify（或 core verify 后传 --verify-file）",
+            )
+
+        def _bad(fact: str) -> TransitionResult:
+            return _fail(
+                vc_codes.VERIFY_FAILED,
+                fact,
+                snapshot,
+                current_code=current_code,
+                to_code=target,
+                action="用 core verify / transition --verify 重新生成证据；禁止手写",
+            )
+
+        schema = provided.get("schema")
+        if isinstance(schema, bool) or not isinstance(schema, int) or schema != 1:
+            return _bad(f"验证证据 schema 非法: {schema!r}（期望 1）")
+        if provided.get("ok") is not True:
+            return _bad(f"验证未通过: ok={provided.get('ok')!r}（须为布尔 true）")
+        project = provided.get("project")
+        if not isinstance(project, str) or not project:
+            return _bad("验证证据缺少 project：无法证明证据属于本项目")
+        if project != str(store.resolved.project_root):
+            return _bad(f"验证证据属于其他项目: {project}（当前 {store.resolved.project_root}）")
+        evidence_loop = provided.get("loop")
+        if isinstance(evidence_loop, bool) or not isinstance(evidence_loop, int):
+            return _bad(f"验证证据缺少合法 loop: {evidence_loop!r}")
+        if evidence_loop != current_loop:
+            return _bad(f"验证证据属于 Loop {evidence_loop}，当前 Loop {current_loop}（修复后需重跑）")
+        source = provided.get("profile_source")
+        if not isinstance(source, str) or not source.strip():
+            return _bad("验证证据缺少 profile_source：无法追溯跑了哪个画像")
+        checks = provided.get("checks")
+        if not isinstance(checks, list) or not checks:
+            return _bad('验证证据缺少 checks：空证据不构成通过（禁止手写 {"ok": true}）')
+        for index, item in enumerate(checks):
+            if not isinstance(item, Mapping):
+                return _bad(f"checks[{index}] 不是对象")
+            if not isinstance(item.get("name"), str) or not item["name"].strip():
+                return _bad(f"checks[{index}] 缺少 name")
+            if item.get("ok") is not True:
+                return _bad(f"checks[{index}]（{item.get('name')}）未通过: ok={item.get('ok')!r}")
+            exit_code = item.get("exit_code")
+            if isinstance(exit_code, bool) or not isinstance(exit_code, int) or exit_code != 0:
+                return _bad(f"checks[{index}]（{item.get('name')}）exit_code={exit_code!r}（须为整数 0）")
+        failed = provided.get("failed")
+        if failed:
+            return _bad(f"验证证据 failed 非空: {failed!r}")
 
     # 4. 出口证据（S14 出口必须含用户原话证据）
     if current_code == "S14":
@@ -782,6 +844,8 @@ def transition(
     }
     if level is not None:
         updates["level"] = int(level)
+    if verify_evidence is not None:
+        updates["_verify"] = dict(verify_evidence)
     if current_step is not None:
         updates["current_step"] = current_step
     if target in (PAUSE, "S14"):
@@ -849,9 +913,11 @@ def transition(
             "resume",
             "review",
             "_resume_from",
+            "_verify",
         ):
             updates[key] = defaults.get(key, [] if key != "resume" else "")
         updates["_resume_from"] = ""
+        updates["_verify"] = {}
         # 归档路径由 CheckpointStore 以 normalize_fields({}) 重置（loop/level 归 0），
         # 故这里无需显式写 level；「新任务不复用上一任务分级」由
         # tests/core/test_state_machine.py::test_v5_follow_up_resets_loop 守护。
@@ -872,6 +938,7 @@ def transition(
                 "resume",
                 "review",
                 "_resume_from",
+                "_verify",
             )
             if archived
             else ()

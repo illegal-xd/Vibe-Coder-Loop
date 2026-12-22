@@ -1,0 +1,281 @@
+{
+  "_doc": "阶段价值契约：每个阶段产出什么、被谁消费、哪些产物是重复劳动。人读事实源 = docs/audits/stage-value-2026-12-11.md；本文件是机器可读副本，由 `python3 -m runtime.core stage-audit` 校验。设计约束：不靠减少阶段解决问题，只回答「产物有没有消费者 / 是否两个阶段在做同一件事」。",
+  "_canonical": "docs/audits/stage-value-2026-12-11.md",
+  "version": 1,
+  "stages": [
+    {
+      "code": "S0",
+      "label": "Idle",
+      "purpose": "等待用户输入；无产物。",
+      "produces": [],
+      "consumed_by": [],
+      "skip_when": null,
+      "value": "low"
+    },
+    {
+      "code": "S1",
+      "label": "Intent",
+      "purpose": "把用户语言转成可引用的目标三元组 + 任务分类 + 冲突预检；下游所有阶段的引用锚点。",
+      "produces": [
+        "goal_triple",
+        "task_class",
+        "conflict_precheck"
+      ],
+      "consumed_by": [
+        "S2",
+        "S4",
+        "S5",
+        "S7",
+        "S13"
+      ],
+      "skip_when": "Level 0 内联执行（产物仍存在，只是不单独成阶段）",
+      "value": "high"
+    },
+    {
+      "code": "S2",
+      "label": "Preflight",
+      "purpose": "环境事实 + 验证画像 + 影响面 + 规则最小召回；一次调用替代 N 次导航读取。",
+      "produces": [
+        "environment_facts",
+        "verify_profile",
+        "impact_map",
+        "rule_recall_evidence",
+        "feedback_injection"
+      ],
+      "consumed_by": [
+        "S5",
+        "S6",
+        "S7",
+        "S8",
+        "S9",
+        "S10"
+      ],
+      "skip_when": "Level 0 仅保留最小召回 + 消费清单；代码向检查由 Level 1+ 执行",
+      "value": "high",
+      "duplicates": [
+        "rule_recall_evidence"
+      ]
+    },
+    {
+      "code": "S3",
+      "label": "Decision",
+      "purpose": "用户意图与安全红线冲突时输出 Conflict Card + 选定路径；无冲突不激活。",
+      "produces": [
+        "conflict_card",
+        "chosen_path"
+      ],
+      "consumed_by": [
+        "S4"
+      ],
+      "skip_when": "S1 冲突预检无冲突",
+      "value": "medium"
+    },
+    {
+      "code": "S4",
+      "label": "Router",
+      "purpose": "复杂度分级（Level）+ Loop Depth + 模式，决定后续哪些阶段激活；所有阶段的门控输入。",
+      "produces": [
+        "complexity_level",
+        "loop_depth",
+        "mode"
+      ],
+      "consumed_by": [
+        "S5",
+        "S6",
+        "S7",
+        "S8",
+        "S9",
+        "S10",
+        "S11",
+        "S12",
+        "S13"
+      ],
+      "skip_when": null,
+      "value": "high"
+    },
+    {
+      "code": "S5",
+      "label": "Clarify",
+      "purpose": "需求复述 + 关键约束 + Requirement Card（每条验收标准带一种验证方式）。",
+      "produces": [
+        "requirement_restatement",
+        "constraints",
+        "spec_card"
+      ],
+      "consumed_by": [
+        "S6",
+        "S7",
+        "S9",
+        "S10",
+        "S13"
+      ],
+      "skip_when": "Level 0/1（单文件以下，无跨模块歧义面）",
+      "value": "high"
+    },
+    {
+      "code": "S6",
+      "label": "Design",
+      "purpose": "模块划分 + 数据流 + 状态矩阵 + 接口契约；只设计不写码。",
+      "produces": [
+        "module_map",
+        "data_flow",
+        "state_matrix",
+        "interface_contract"
+      ],
+      "consumed_by": [
+        "S7",
+        "S8",
+        "S10"
+      ],
+      "skip_when": "Level 0/1",
+      "value": "high"
+    },
+    {
+      "code": "S7",
+      "label": "Plan",
+      "purpose": "Step 计划 + 计划契约（文件集）+ 编排决策；Code 与 Review 的判据来源。",
+      "produces": [
+        "step_plan",
+        "plan_contract",
+        "orchestration_decision"
+      ],
+      "consumed_by": [
+        "S8",
+        "S10",
+        "S13"
+      ],
+      "skip_when": "Level 0/1（无 S7，计划契约标「不适用」）",
+      "value": "high",
+      "duplicates": [
+        "plan_contract"
+      ]
+    },
+    {
+      "code": "S8",
+      "label": "Code",
+      "purpose": "实现 + 关键决策说明 + 与 Step/计划契约的对应关系。",
+      "produces": [
+        "code_diff",
+        "code_decisions",
+        "rule_recall_evidence",
+        "plan_contract"
+      ],
+      "consumed_by": [
+        "S9",
+        "S10",
+        "S13"
+      ],
+      "skip_when": null,
+      "value": "high",
+      "duplicates": [
+        "rule_recall_evidence",
+        "plan_contract"
+      ]
+    },
+    {
+      "code": "S9",
+      "label": "Test",
+      "purpose": "验证证据（机器执行）+ 测试报告；每条验收标准落到一种验证方式。",
+      "produces": [
+        "verification_evidence",
+        "test_report",
+        "metrics_event"
+      ],
+      "consumed_by": [
+        "S10",
+        "S13"
+      ],
+      "skip_when": "Level 0；Level 1 仅轻量自测（≥1 项可观察验证）",
+      "value": "high",
+      "duplicates": [
+        "metrics_event"
+      ]
+    },
+    {
+      "code": "S10",
+      "label": "Review",
+      "purpose": "审查判定（A/B/C）+ 问题清单；独立视角，不写这段代码。",
+      "produces": [
+        "review_verdict",
+        "issue_list",
+        "metrics_event"
+      ],
+      "consumed_by": [
+        "S8",
+        "S11",
+        "S13"
+      ],
+      "skip_when": "Level 0（文档子集 5 项内联）",
+      "value": "high",
+      "duplicates": [
+        "metrics_event"
+      ]
+    },
+    {
+      "code": "S11",
+      "label": "Reflection",
+      "purpose": "信号门控命中时输出 Reflection Card（含 Pattern Fingerprint）；未命中直接跳过。",
+      "produces": [
+        "reflection_card"
+      ],
+      "consumed_by": [
+        "S12"
+      ],
+      "skip_when": "信号门控未命中（skip / insufficient）",
+      "value": "medium"
+    },
+    {
+      "code": "S12",
+      "label": "Memory Evolution",
+      "purpose": "收尾回写（消费计数 + 指标）+ 有质量的经验沉淀；唯一写记忆出口。",
+      "produces": [
+        "memory_writeback",
+        "metrics_event"
+      ],
+      "consumed_by": [
+        "S13"
+      ],
+      "skip_when": "Level 0/1（出口内联回写，无独立阶段）",
+      "value": "medium",
+      "duplicates": [
+        "metrics_event"
+      ]
+    },
+    {
+      "code": "S13",
+      "label": "Complete",
+      "purpose": "收尾：仪表盘 + Checkpoint 关闭 + 待决策清单 + 最终摘要。",
+      "produces": [
+        "final_summary",
+        "pending_decisions",
+        "checkpoint_close",
+        "skill_metrics_dashboard"
+      ],
+      "consumed_by": [
+        "USER",
+        "NEXT_LOOP"
+      ],
+      "skip_when": null,
+      "value": "high"
+    },
+    {
+      "code": "S14",
+      "label": "Safe Mode",
+      "purpose": "异常保护：停止自动修改 + 风险报告 + 等用户确认。",
+      "produces": [
+        "risk_report"
+      ],
+      "consumed_by": [
+        "USER"
+      ],
+      "skip_when": "未触发异常",
+      "value": "high"
+    }
+  ],
+  "resolutions": {
+    "rule_recall_evidence": "S2",
+    "plan_contract": "S7",
+    "metrics_event": "S12"
+  },
+  "_resolutions_note": "重复产物的唯一归属：S2 是规则/经验召回的唯一定点，S8 只做缺口补读；S7 是计划契约的唯一声明点，S8 漂移时回 S7 重声明；S12 是指标落库的唯一提交点，S9/S10 只记增量事件。"
+}

@@ -257,7 +257,7 @@ if [ -n "${SELFTEST_CMD:-}" ] && command -v python3 >/dev/null 2>&1; then
   elif eval "$SELFTEST_CMD" >"$SMOKE_SELFTEST_LOG" 2>&1; then
     [ "$SMOKE_QUIET" -eq 1 ] || echo "  ✓ SELFTEST_CMD PASS"
   else
-    smoke_hit STRUCTURAL_INCONSISTENT "$SELFTEST_CMD" 0 "自测 FAIL（见 $SMOKE_SELFTEST_LOG）"
+    smoke_hit STRUCTURAL_INCONSISTENT "$SELFTEST_CMD" 0 "自测 FAIL（见 ${SMOKE_SELFTEST_LOG}）"
   fi
 else
   echo "  ⚠ 跳过（未配置 SELFTEST_CMD 或 python3 不可用）"

@@ -1,29 +1,21 @@
 /**
- * Output/definition slimming strategies adapted from OpenSlimedit
- * (https://github.com/ASidorenkoCode/openslimedit, MIT).
- * The upstream MIT notice is preserved in slim-edit.LICENSE.
- *
- * Three independent, opt-out strategies:
- *   1. `toolDescriptions` — replace verbose built-in tool descriptions with
- *      minimal ones. Tool schemas are sent with every API call, so the saving
- *      repeats per request; within one request round it is charged once even
- *      if the runtime rebuilds the schema several times.
- *   2. `compactRead` — shorten absolute read paths and drop the type tag and
- *      footer boilerplate from read output.
- *   3. `lineRangeEdit` — expand `oldString: "55-64"` to the actual file lines
- *      before the native edit tool runs, so the model does not have to
- *      reproduce the content.
- *
- * All hooks are fail-open: a malformed payload, an unreadable file, or a
- * preview run leaves the original value untouched. Statistics use the same
- * funnel as the message-pruning strategies so the token-usage card can render
- * them without a second schema.
+ * Definition/output slimming strategies adapted from OpenSlimedit (MIT; see
+ * slim-edit.LICENSE): toolDescriptions, compactRead, lineRangeEdit. All hooks
+ * are fail-open and share the message-pruning funnel schema.
  */
 
 import fs from "node:fs";
 import path from "node:path";
 
-import { byteLength, estimateTokens } from "./core.js";
+import {
+  TOOL_ALIASES,
+  byteLength,
+  canonicalToolID,
+  estimateTokens,
+  isPlainObject,
+} from "./core.js";
+
+export { TOOL_ALIASES, canonicalToolID };
 
 /** Minimal descriptions; only existing tools are touched. */
 export const DEFAULT_SLIM_TOOL_DESCRIPTIONS = Object.freeze({
@@ -39,37 +31,13 @@ export const DEFAULT_SLIM_TOOL_DESCRIPTIONS = Object.freeze({
   webfetch: "Fetch URL.",
 });
 
-/**
- * Hosts and forks name the same built-in differently (`shell` vs `bash`,
- * Claude-style `Read`/`Write`). Without this map every hook silently reports
- * `unsupported_tool` and the strategy looks "implemented but never fires".
- */
-export const TOOL_ALIASES = Object.freeze({
-  read_file: "read",
-  readFile: "read",
-  Read: "read",
-  write_file: "write",
-  writeFile: "write",
-  Write: "write",
-  edit_file: "edit",
-  editFile: "edit",
-  Edit: "edit",
-  shell: "bash",
-  Bash: "bash",
-  run_command: "bash",
-  search_files: "grep",
-  Grep: "grep",
-  find_files: "glob",
-  Glob: "glob",
+/** Parameter-level hints paired with the tool descriptions above. */
+export const DEFAULT_SLIM_PARAM_DESCRIPTIONS = Object.freeze({
+  edit: Object.freeze({
+    oldString:
+      "The exact text to replace (must be unique), or a line range like '55-64' using line numbers from read output.",
+  }),
 });
-
-/** Map a host tool name onto the canonical built-in name. */
-export function canonicalToolID(toolID) {
-  if (typeof toolID !== "string" || toolID.length === 0) return "";
-  // Own-property check: `TOOL_ALIASES["constructor"]` would otherwise resolve
-  // through the prototype chain and return a function.
-  return Object.hasOwn(TOOL_ALIASES, toolID) ? TOOL_ALIASES[toolID] : toolID;
-}
 
 export const SLIM_EDIT_STRATEGIES = Object.freeze([
   "toolDescriptions",
@@ -91,7 +59,6 @@ function skip(stats, reason) {
   stats.skippedReasons[reason] = (stats.skippedReasons[reason] ?? 0) + 1;
 }
 
-/** One strategy's funnel counters, in the shape token-usage.js summarizes. */
 export function createSlimStats({ enabled = true, preview = false } = {}) {
   return {
     enabled,
@@ -104,63 +71,48 @@ export function createSlimStats({ enabled = true, preview = false } = {}) {
     tokenSavingsEstimated: 0,
     tokenSavingsEstimatedIfApplied: 0,
     outputBytesRemovedActual: 0,
-    // Tool-description text actually rewritten in this round, in estimated
-    // tokens. `before - after` equals `tokenSavingsEstimated`, but reporting
-    // both sides lets the usage record show a schema-side delta instead of an
-    // unsourced saving (the message-array context delta cannot see them).
     descriptionTokensBefore: 0,
     descriptionTokensAfter: 0,
     skippedReasons: {},
   };
 }
 
-/**
- * Per-plugin state. `enabled`/`preview` are resolved once from config; the
- * counters are mutable and accumulate until the next usage record is written.
- */
 export function createSlimEditState(config = DEFAULT_SLIM_EDIT) {
   const enabled = config?.enabled !== false;
   const preview = config?.preview === true;
+  const stats = (key) =>
+    createSlimStats({ enabled: enabled && config?.[key] !== false, preview });
   return {
-    /**
-     * Tool ids whose description was already charged to the current round.
-     * `tool.definition` carries no request id, so the round itself — every
-     * definition emitted before the next transform — is the only boundary the
-     * plugin can observe. Reset with the definitions bucket.
-     */
+    // tool.definition carries no request id; the round boundary is the only
+    // observable scope, reset together with the definitions bucket.
     seenToolIDs: new Set(),
-    toolDescriptions: createSlimStats({
-      enabled: enabled && config?.toolDescriptions !== false,
-      preview,
-    }),
-    compactRead: createSlimStats({
-      enabled: enabled && config?.compactRead !== false,
-      preview,
-    }),
-    lineRangeEdit: createSlimStats({
-      enabled: enabled && config?.lineRangeEdit !== false,
-      preview,
-    }),
+    toolDescriptions: stats("toolDescriptions"),
+    compactRead: stats("compactRead"),
+    lineRangeEdit: stats("lineRangeEdit"),
   };
 }
 
-/** Add `source` counters into `target`; used to attach definition savings. */
+const SLIM_NUMERIC_KEYS = [
+  "recordsTotal",
+  "eligibleCount",
+  "candidateCount",
+  "markedCount",
+  "changedCount",
+  "tokenSavingsEstimated",
+  "tokenSavingsEstimatedIfApplied",
+  "outputBytesRemovedActual",
+  "descriptionTokensBefore",
+  "descriptionTokensAfter",
+];
+
+/** Add source counters into target; used to attach definition savings. */
 export function mergeSlimStats(target, source) {
   if (!target || !source) return target;
   for (const key of SLIM_EDIT_STRATEGIES) {
     const from = source[key];
     const to = target[key];
     if (!from || !to) continue;
-    to.recordsTotal += from.recordsTotal;
-    to.eligibleCount += from.eligibleCount;
-    to.candidateCount += from.candidateCount;
-    to.markedCount += from.markedCount;
-    to.changedCount += from.changedCount;
-    to.tokenSavingsEstimated += from.tokenSavingsEstimated;
-    to.tokenSavingsEstimatedIfApplied += from.tokenSavingsEstimatedIfApplied;
-    to.outputBytesRemovedActual += from.outputBytesRemovedActual;
-    to.descriptionTokensBefore = (to.descriptionTokensBefore ?? 0) + (from.descriptionTokensBefore ?? 0);
-    to.descriptionTokensAfter = (to.descriptionTokensAfter ?? 0) + (from.descriptionTokensAfter ?? 0);
+    for (const field of SLIM_NUMERIC_KEYS) to[field] = (to[field] ?? 0) + (from[field] ?? 0);
     for (const [reason, count] of Object.entries(from.skippedReasons ?? {})) {
       to.skippedReasons[reason] = (to.skippedReasons[reason] ?? 0) + count;
     }
@@ -168,27 +120,23 @@ export function mergeSlimStats(target, source) {
   return target;
 }
 
-/** True when any strategy observed activity (even a skipped call). */
 export function hasSlimActivity(state) {
-  if (!state || typeof state !== "object") return false;
-  return SLIM_EDIT_STRATEGIES.some((key) => {
-    const stats = state[key];
-    return stats && stats.recordsTotal > 0;
-  });
+  return (
+    !!state &&
+    typeof state === "object" &&
+    SLIM_EDIT_STRATEGIES.some((key) => state[key] && state[key].recordsTotal > 0)
+  );
 }
 
-/**
- * Bounded per-session store plus one process-wide definitions bucket.
- * `tool.definition` has no session id, so its saving is attached to the next
- * transform and then to that session's usage record.
- */
+/** Bounded per-session store plus one process-wide definitions bucket. */
 export function createSlimEditStore(config = DEFAULT_SLIM_EDIT, options = {}) {
   const maxSessions = Number.isInteger(options.maxSessions) ? options.maxSessions : 64;
   const sessions = new Map();
   let definitions = createSlimEditState(config);
-
+  const keyOf = (sessionID) =>
+    typeof sessionID === "string" && sessionID.length > 0 ? sessionID : "__anonymous__";
   function session(sessionID) {
-    const key = typeof sessionID === "string" && sessionID.length > 0 ? sessionID : "__anonymous__";
+    const key = keyOf(sessionID);
     let state = sessions.get(key);
     if (!state) {
       state = createSlimEditState(config);
@@ -201,17 +149,14 @@ export function createSlimEditStore(config = DEFAULT_SLIM_EDIT, options = {}) {
     }
     return state;
   }
-
   return {
-    definitions() {
-      return definitions;
-    },
+    definitions: () => definitions,
     resetDefinitions() {
       definitions = createSlimEditState(config);
     },
     session,
     takeSession(sessionID) {
-      const key = typeof sessionID === "string" && sessionID.length > 0 ? sessionID : "__anonymous__";
+      const key = keyOf(sessionID);
       const state = sessions.get(key) ?? createSlimEditState(config);
       sessions.delete(key);
       return state;
@@ -219,199 +164,160 @@ export function createSlimEditStore(config = DEFAULT_SLIM_EDIT, options = {}) {
   };
 }
 
+/** Live parameter property objects this module would rewrite; unreadable schemas fail open. */
+function planParameterSlimming(output, paramSlims) {
+  if (!paramSlims) return [];
+  const parameters = output && isPlainObject(output.parameters) ? output.parameters : null;
+  const properties =
+    parameters && isPlainObject(parameters.properties) ? parameters.properties : null;
+  if (!properties) return [];
+  const rewrites = [];
+  for (const [key, next] of Object.entries(paramSlims)) {
+    const property = properties[key];
+    if (!isPlainObject(property)) continue;
+    if (typeof property.description !== "string" || property.description === next) continue;
+    rewrites.push({
+      property,
+      next,
+      before: estimateTokens(property.description),
+      after: estimateTokens(next),
+    });
+  }
+  return rewrites;
+}
+
 /**
- * Replace a verbose tool description. The model-facing schema is rebuilt for
- * every request, so this saving repeats per request rather than per session.
- *
- * A request may emit the same definition more than once before it is sent (the
- * runtime rebuilds the schema). The rewrite is still applied to every copy —
- * otherwise the verbose text could reach the model — but the saving is charged
- * once per `(round, toolID)`; later copies are recorded as
- * `duplicate_definition` so the funnel still balances.
+ * Replace verbose tool descriptions. Rewrites every copy, but charges savings
+ * once per (round, toolID); later copies are `duplicate_definition`.
  */
 export function slimToolDefinition(input, output, state, config = DEFAULT_SLIM_EDIT) {
   const stats = state.toolDescriptions;
   stats.recordsTotal += 1;
-
-  if (!config.enabled || !config.toolDescriptions) {
-    skip(stats, "disabled");
-    return;
-  }
-  if (!output || typeof output.description !== "string") {
-    skip(stats, "missing_description");
-    return;
-  }
+  if (!config.enabled || !config.toolDescriptions) return skip(stats, "disabled");
+  if (!output || typeof output.description !== "string") return skip(stats, "missing_description");
   const toolID = canonicalToolID(input?.toolID);
-  const slim = DEFAULT_SLIM_TOOL_DESCRIPTIONS[toolID];
-  if (typeof slim !== "string") {
-    skip(stats, "unsupported_tool");
-    return;
-  }
-
+  const defaultSlim = DEFAULT_SLIM_TOOL_DESCRIPTIONS[toolID];
+  if (typeof defaultSlim !== "string") return skip(stats, "unsupported_tool");
+  // The edit one-liner and param hint advertise lineRangeEdit; do not promise it when off.
+  const slim =
+    toolID === "edit" && config.lineRangeEdit === false
+      ? "Edit file by exact string replacement."
+      : defaultSlim;
+  const paramSlims =
+    config.lineRangeEdit === false ? null : DEFAULT_SLIM_PARAM_DESCRIPTIONS[toolID];
+  const rewrites = planParameterSlimming(output, paramSlims);
+  const applyParameters = () => {
+    for (const rewrite of rewrites) {
+      try {
+        rewrite.property.description = rewrite.next;
+      } catch {
+        // Best-effort; accounting never turns a failed rewrite into an error.
+      }
+    }
+  };
+  const applyDescription = () => {
+    try {
+      output.description = slim;
+      return true;
+    } catch {
+      return false;
+    }
+  };
   const seen = state.seenToolIDs;
   if (seen instanceof Set && seen.has(toolID)) {
     if (!config.preview) {
-      try {
-        output.description = slim;
-      } catch {
-        // Best-effort: accounting never turns a failed rewrite into an error.
-      }
+      applyDescription();
+      applyParameters();
     }
     skip(stats, "duplicate_definition");
     return;
   }
-
   stats.eligibleCount += 1;
   if (output.description === slim) {
+    if (!config.preview) applyParameters();
     skip(stats, "already_slim");
     return;
   }
-
-  const beforeTokens = estimateTokens(output.description);
-  const afterTokens = estimateTokens(slim);
+  const beforeTokens =
+    estimateTokens(output.description) +
+    rewrites.reduce((total, rewrite) => total + rewrite.before, 0);
+  const afterTokens =
+    estimateTokens(slim) + rewrites.reduce((total, rewrite) => total + rewrite.after, 0);
   stats.candidateCount += 1;
   const saved = beforeTokens - afterTokens;
-  if (saved <= 0) {
-    skip(stats, "no_positive_savings");
-    return;
-  }
+  if (saved <= 0) return skip(stats, "no_positive_savings");
   if (seen instanceof Set) seen.add(toolID);
   stats.markedCount += 1;
   stats.tokenSavingsEstimatedIfApplied += saved;
-
-  if (config.preview) {
-    skip(stats, "preview");
-    return;
-  }
-  try {
-    output.description = slim;
-  } catch {
-    skip(stats, "output_read_only");
-    return;
-  }
+  if (config.preview) return skip(stats, "preview");
+  if (!applyDescription()) return skip(stats, "output_read_only");
+  applyParameters();
   stats.changedCount += 1;
   stats.tokenSavingsEstimated += saved;
   stats.descriptionTokensBefore += beforeTokens;
   stats.descriptionTokensAfter += afterTokens;
 }
 
-/**
- * Estimated tokens of the tool-description text touched by the definition
- * round, or null when nothing was rewritten. Only `description` is visible to
- * the hook; `parameters` and the rest of the schema are not measured.
- */
 export function slimDescriptionEstimates(state) {
   const stats = state?.toolDescriptions;
   if (!stats || !(stats.descriptionTokensBefore > 0)) return null;
   return { before: stats.descriptionTokensBefore, after: stats.descriptionTokensAfter };
 }
 
-/**
- * Compact one `read` result. Path shortening is lexically relative to the
- * project directory; no file-system probe is performed.
- */
+/** Compact one read result; path shortening is purely lexical. */
 export function compactReadOutput(directory, input, output, state, config = DEFAULT_SLIM_EDIT) {
   const stats = state.compactRead;
   stats.recordsTotal += 1;
-
-  if (!config.enabled || !config.compactRead) {
-    skip(stats, "disabled");
-    return;
-  }
-  if (canonicalToolID(input?.tool) !== "read") {
-    skip(stats, "unsupported_tool");
-    return;
-  }
-  if (!output || typeof output.output !== "string") {
-    skip(stats, "missing_output");
-    return;
-  }
-  if (output.output.includes("<type>directory</type>")) {
-    skip(stats, "directory");
-    return;
-  }
-
+  if (!config.enabled || !config.compactRead) return skip(stats, "disabled");
+  if (canonicalToolID(input?.tool) !== "read") return skip(stats, "unsupported_tool");
+  if (!output || typeof output.output !== "string") return skip(stats, "missing_output");
+  if (output.output.includes("<type>directory</type>")) return skip(stats, "directory");
   const pathMatch = output.output.match(/<path>(.+?)<\/path>/);
-  if (!pathMatch) {
-    skip(stats, "unparsed_output");
-    return;
-  }
+  if (!pathMatch) return skip(stats, "unparsed_output");
   stats.eligibleCount += 1;
-
   const before = output.output;
-  const rawPath = pathMatch[1];
-  let relative;
+  const toRelative = (raw) => {
+    const absolute = path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(directory, raw);
+    const relative = path.relative(directory, absolute);
+    return relative || null;
+  };
+  let firstRelative;
   try {
-    // `read` normally reports an absolute path, but a relative one must be
-    // resolved against the project before computing the relative form.
-    const absolute = path.isAbsolute(rawPath)
-      ? path.normalize(rawPath)
-      : path.resolve(directory, rawPath);
-    relative = path.relative(directory, absolute);
+    firstRelative = toRelative(pathMatch[1]);
   } catch {
-    skip(stats, "path_normalize_failed");
-    return;
+    return skip(stats, "path_normalize_failed");
   }
-  if (!relative) {
-    skip(stats, "empty_relative_path");
-    return;
-  }
-
-  // Rewrite every `<path>` occurrence. A multi-file read echoes one tag per
-  // file, and replacing only the first value left the other absolute paths in
-  // place (defeating the point of compaction).
-  let text = before.replace(/<path>([^<]*)<\/path>/g, (match, raw) => {
-    try {
-      const absolute = path.isAbsolute(raw)
-        ? path.normalize(raw)
-        : path.resolve(directory, raw);
-      const relativePath = path.relative(directory, absolute);
-      return relativePath ? `<path>${relativePath}</path>` : match;
-    } catch {
-      return match;
-    }
-  });
-  text = text.replace("<type>file</type>\n", "");
-  // The `(End of file - total N lines)` footer is deliberately kept: Supersede
-  // Writes uses it as its end-of-file proof (`inspectRead`), so stripping it
-  // here would silently disqualify every compacted read as a superseder on
-  // hosts that report no structured `truncated`/`display` metadata.
-
-  if (text === before) {
-    skip(stats, "no_change");
-    return;
-  }
+  if (!firstRelative) return skip(stats, "empty_relative_path");
+  // Rewrite every <path> occurrence (multi-file reads echo one tag per file).
+  let text = before
+    .replace(/<path>([^<]*)<\/path>/g, (match, raw) => {
+      try {
+        const relative = toRelative(raw);
+        return relative ? `<path>${relative}</path>` : match;
+      } catch {
+        return match;
+      }
+    })
+    .replace("<type>file</type>\n", "");
+  // The EOF footer is kept: Supersede Writes uses it as end-of-file proof.
+  if (text === before) return skip(stats, "no_change");
   stats.candidateCount += 1;
-
   const saved = estimateTokens(before) - estimateTokens(text);
-  if (text.length >= before.length || saved <= 0) {
-    // A relative path can be longer when the file lives outside the project;
-    // never trade a larger prompt for a cosmetic path change.
-    skip(stats, "no_positive_savings");
-    return;
-  }
+  if (text.length >= before.length || saved <= 0) return skip(stats, "no_positive_savings");
   stats.markedCount += 1;
   stats.tokenSavingsEstimatedIfApplied += saved;
-
-  if (config.preview) {
-    skip(stats, "preview");
-    return;
-  }
+  if (config.preview) return skip(stats, "preview");
   try {
     output.output = text;
   } catch {
-    skip(stats, "output_read_only");
-    return;
+    return skip(stats, "output_read_only");
   }
   stats.changedCount += 1;
   stats.tokenSavingsEstimated += saved;
   stats.outputBytesRemovedActual += byteLength(before) - byteLength(text);
 }
 
-/**
- * Expand `oldString: "55-64"` into the exact lines before the edit tool runs.
- * Literal matches win: a file that really contains "55-64" is never rewritten.
- */
+/** Expand `oldString: "55-64"` into exact file lines before the edit tool runs. */
 export function expandLineRangeEdit(
   directory,
   input,
@@ -422,86 +328,46 @@ export function expandLineRangeEdit(
 ) {
   const stats = state.lineRangeEdit;
   stats.recordsTotal += 1;
-
-  if (!config.enabled || !config.lineRangeEdit) {
-    skip(stats, "disabled");
-    return;
-  }
-  if (input?.tool !== "edit") {
-    skip(stats, "unsupported_tool");
-    return;
-  }
+  if (!config.enabled || !config.lineRangeEdit) return skip(stats, "disabled");
+  if (canonicalToolID(input?.tool) !== "edit") return skip(stats, "unsupported_tool");
   const args = output && typeof output.args === "object" ? output.args : null;
-  if (!args) {
-    skip(stats, "missing_args");
-    return;
-  }
-  if (typeof args.oldString !== "string" || args.oldString.length === 0) {
-    skip(stats, "missing_old_string");
-    return;
-  }
-  if (typeof args.filePath !== "string" || args.filePath.length === 0) {
-    skip(stats, "missing_file_path");
-    return;
-  }
+  if (!args) return skip(stats, "missing_args");
+  if (typeof args.oldString !== "string" || args.oldString.length === 0) return skip(stats, "missing_old_string");
+  if (typeof args.filePath !== "string" || args.filePath.length === 0) return skip(stats, "missing_file_path");
   stats.eligibleCount += 1;
-
   const match = args.oldString.trim().match(LINE_RANGE_RE);
-  if (!match) {
-    skip(stats, "not_line_range");
-    return;
-  }
-
-  const readFileSync = typeof options.readFileSync === "function" ? options.readFileSync : fs.readFileSync;
+  if (!match) return skip(stats, "not_line_range");
+  const readFileSync =
+    typeof options.readFileSync === "function" ? options.readFileSync : fs.readFileSync;
   const filePath = path.isAbsolute(args.filePath)
     ? path.normalize(args.filePath)
     : path.resolve(directory, args.filePath);
-
   let content;
   try {
     content = readFileSync(filePath, "utf-8");
   } catch {
-    skip(stats, "file_unreadable");
-    return;
+    return skip(stats, "file_unreadable");
   }
-  if (typeof content !== "string") {
-    skip(stats, "file_unreadable");
-    return;
-  }
-  // A literal oldString is authoritative and must not be replaced by a range.
-  if (content.includes(args.oldString)) {
-    skip(stats, "literal_match");
-    return;
-  }
-
+  if (typeof content !== "string") return skip(stats, "file_unreadable");
+  if (content.includes(args.oldString)) return skip(stats, "literal_match");
   const lines = content.split("\n");
+  if (lines.length > 1 && lines[lines.length - 1] === "" && content.endsWith("\n")) lines.pop();
   const startLine = parseInt(match[1], 10);
   const endLine = match[2] ? parseInt(match[2], 10) : startLine;
-  if (!(startLine >= 1 && endLine <= lines.length && startLine <= endLine)) {
-    skip(stats, "range_out_of_bounds");
-    return;
-  }
-
+  if (!(startLine >= 1 && endLine <= lines.length && startLine <= endLine)) return skip(stats, "range_out_of_bounds");
   const expanded = lines.slice(startLine - 1, endLine).join("\n");
-  if (expanded.length === 0) {
-    skip(stats, "empty_range");
-    return;
-  }
+  if (expanded.trim().length === 0) return skip(stats, "empty_range");
+  // Native edit rejects non-unique oldString; fail open to keep the original edit.
+  if (content.indexOf(expanded) !== content.lastIndexOf(expanded)) return skip(stats, "ambiguous_range");
   stats.candidateCount += 1;
-
   const saved = estimateTokens(expanded) - estimateTokens(args.oldString);
   if (saved > 0) stats.tokenSavingsEstimatedIfApplied += saved;
   stats.markedCount += 1;
-
-  if (config.preview) {
-    skip(stats, "preview");
-    return;
-  }
+  if (config.preview) return skip(stats, "preview");
   try {
     args.oldString = expanded;
   } catch {
-    skip(stats, "args_read_only");
-    return;
+    return skip(stats, "args_read_only");
   }
   stats.changedCount += 1;
   if (saved > 0) stats.tokenSavingsEstimated += saved;

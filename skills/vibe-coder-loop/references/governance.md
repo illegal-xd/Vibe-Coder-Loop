@@ -10,6 +10,7 @@ SKILL 文件保留**流程骨架**（触发条件 + 出口 + 安全细节），�
 
 - **Skill Canonical（类型 A）**：宪法层与核心执行契约（kernel.md / policy/safety.md / engine/state-machine.md / SKILL.md / manifest.yaml + transition 出口检查 + review 判定表 + priority.md §3.5 + 映射表 Canonical=A 的 `references/` 完整规则文件）——**文件为事实源**；对应 memory 条目（`skill:policy/priority:conflict-resolution`、`skill:rules/review:hard-constraints`、`skill:rules/intent:decision-arbitration`）仅为摘要/指针/检查模板，`skill:references/*` 为**全文镜像**（`authority=file` + `mirror_kind=fulltext_mirror`，逐字同步），均不构成第二规则源。
 - **Memory Canonical（类型 B）**：项目规则与经验（`rule:*`、`project:*`、`lesson:*`、`pattern:*` 等）——**条目为事实源**；Skill 文件仅"动作 + 指针 + 必要 fallback"（如 transition S2/S13 对 `rule:skill-iteration-manifest` 的处理）。
+- **新增文件型规则（类型 A）**：`references/spec-card.md`（Requirement Card 格式与六类验证方式）+ `references/verify-profile.md`（验证画像格式与证据口径）——**文件为完整规则，无 `skill:` 镜像**，不登记映射表；修改以文件为准。
 - **Static Reference（类型 C，覆盖映射表中 skill:* 规则条目）**：Skill 文件 = 稳定摘要 + 降级 fallback；`skill:*` 条目 = **完整规则的 Canonical Source**。两者是"摘要/完整版"关系，不是两条独立规则；修改规则时以条目为准并同步文件摘要。
 - **协议核心特例（通用 vs 实例分治）**：拆分后，`learning/memory/` 分片按 canonical 归属分两类：
   - **通用概念 → canonical = `delx-memory-protocol/protocol.md`**：三层体系 / 命名空间 / Tag-scope / TTL / Relevance / supersession / Consolidation / 跨项目迁移。本 skill 的 `learning/memory/architecture.md` + `learning/memory/advanced.md` = **实例特化 + 指针**（通用概念已裁指针，非第二 canonical，非 fallback 副本）；修改通用概念以 `delx-memory-protocol` 为准。

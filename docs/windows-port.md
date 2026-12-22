@@ -37,12 +37,15 @@
 | 10 | `.opencode/context-dedup/core.js`（`repeatedTargets`） | `info.cwd` 直接拼前缀，与目标键（已 `normalizePath` 成 `/` 分隔 + 盘符）比较 | cwd 也过 `normalizePath` 再拼前缀；`<external>/` 判定补盘符绝对路径（`^[A-Za-z]:/`） | Windows 下 `cwd` 是 `D:\repo`、目标键是 `D:/repo/...`，前缀永不匹配 → 诊断日志把项目内重复读取全报成 `<external>/<basename>`。纯诊断口径，不影响裁剪决策 |
 | 11 | `tests/context-dedup/triggerability.test.mjs` | 只覆盖 POSIX cwd | 新增用例「a Windows-style cwd still reports project-relative repeated targets」（`cwd: "D:\\repo"`，纯字符串逻辑，macOS 同样可跑） | 锁住 #10，防止回归 |
 | 12 | `.opencode/plugins/vibe-bridge.js`（`looksVerifiable`） | 只按 `startsWith("/")` 判绝对路径 | 增 `^[A-Za-z]:[\\/]` 与 `\\\\` 前缀判定；引用含 `\` 也视为路径形态 | core 的 `Path.is_absolute()` 在 Windows 对 `D:\repo\x.md` 返回 true，插件侧却放行 → 白花一次 spawn 才被 CLI 拒绝。测试：`vc_transition rejects drive-absolute references (Windows) without spawning` |
+| 13 | `scripts/token-usage/export_card_data.py` | `os.path.relpath(OUT_FILE, ROOT)` 直接用于日志 | 捕获 `ValueError` 并降级为 `os.path.abspath(OUT_FILE)` | Windows 下输出文件常落在 `%TEMP%`（C:）而仓库在 D:，跨盘符 `relpath` 抛 `ValueError` → main 的 `export-card.test.mjs` 失败。仅影响日志文案，不影响导出数据 |
+| 14 | `runtime/exec/policy.py`（`parse_command_string`） | Windows 用 `shlex.split(..., posix=False)`，保留包裹参数的引号 | 解析后剥离成对首尾引号（仍是 `posix=False`，保留路径反斜杠） | `python3 -c "import sys; sys.exit(3)"` 带引号传给 `-c` 时会被 Python 当作字符串字面量执行（退出码 0）→ main 新增的 verify 门禁把失败命令误判为成功。修复后 `tests/core/test_verify.py` 23/23 通过 |
+| 15 | `runtime/core/verify.py`（`parse_profile`） | `os.path.isabs(cwd)` 在 Windows 对 `/etc` 返回 False | 增 `cwd.startswith(("/", "\\"))` 判定 | POSIX 风格绝对路径可绕过「cwd 必须在项目内」门禁；与 #14 同批修复 |
 
 ### 审计后确认「无需修改」的项
 
 | 位置 | 结论 | 依据 |
 |---|---|---|
-| `runtime/**` | 不改 | 已有 `os.name == "nt"` / `sys.platform == "win32"` 分支：`proc_tree.py` 用 `taskkill /T /F`；`pathnorm.py` 大小写不敏感探测；`checkpoint.py` 加锁分支 |
+| `runtime/**` | 基本不改（例外见 #14/#15） | 已有 `os.name == "nt"` / `sys.platform == "win32"` 分支：`proc_tree.py` 用 `taskkill /T /F`；`pathnorm.py` 大小写不敏感探测；`checkpoint.py` 加锁分支 |
 | `skills/**` 文档中的 `python3 ...` 命令 | 不改 | 属「文档命令」而非运行时路径；`docs/installation.md` 已给出 `python` / `py -3` 替代。Agent 在 Windows 上执行时用 `python` 等价替换 |
 | `backup/config.json`、`runtime/core/memory_store.py` | 不改 | 已声明 Windows 默认 `%USERPROFILE%\.delx-memory\db.sqlite` |
 | `.opencode/context-dedup/**` | 基本不改（例外见上表 #10） | 仅用 `node:os.homedir()` / `node:path`，无 POSIX 绝对路径；token-usage 落在 `~/.config/opencode/token-usage` |
@@ -83,6 +86,7 @@ git merge origin/main                       # 有冲突优先保留平台相关�
 | 日期 | main 基线 | 冲突文件 | 处理 |
 |---|---|---|---|
 | 2026-11-18 | `main@d2f664e`（context-dedup P0–P2 修复 7 提交 + demo 页） | `.opencode/plugins/vibe-bridge.js`、`tests/context-dedup/slim-edit.test.mjs` | 前者：保留 main 的 `toolResult` 宿主契约包装 + 本分支的 Python 启动器补丁（并修 #9 缓存缺陷、#12 绝对路径预检）；后者：期望值同时满足「平台分隔符」与「保留 EOF footer」两项。另修 #10 并补 #11 用例 |
+| 2026-12-22 | `origin/main@53a83b7`（10 提交：规则去重、verify 门禁、runtime stages、提示词注入日志、统一 viewer、插件大重构） | `.opencode/context-dedup/core.js`、`.opencode/plugins/vibe-bridge.js`、`README.md` | core.js：保留 main 的 `key.slice(indexOf(\u0000)+1)`，叠加 #10 的 normalizePath 前缀；vibe-bridge.js：保留 main 的 `sanitizeError` / `timeoutMs` 参数 / `vc_state.injection_log` / `rec ?? {}` 包装，叠加 #1/#2/#9/#12 启动器与 UTF-8 补丁，并给 `spawnOnce` 透传 `timeoutMs`；README：采用 main 的目录树（`prompt-injection/`）。其余 6 处双方同改文件自动合并，#3/#6/#7/#11 与 smoke-check 补丁均保留。另修 #13/#14/#15 |
 
 ## 五、验证命令与结果
 
@@ -120,6 +124,15 @@ bash scripts/verify-symlinks.sh --host
 - 真插件 + 真 `runtime.core`：`vc_state` → `{ mode: "resume", phase: "S0 Idle", rev: <随会话推进> }`，`title=vibe S0 Idle`；证明 Windows 启动器（`python`）与宿主 `{title, output, metadata}` 契约同时成立。
 - `node --check .opencode/plugins/vibe-bridge.js` → 0（冲突解决后语法有效，无残留标记）。
 
+合并后复验（2026-12-22，`origin/main@53a83b7` 已合入）：
+
+- `node --test tests/context-dedup/*.test.mjs tests/plugins/*.test.mjs tests/viewer/*.test.mjs` → **437 tests：436 pass / 1 fail**（失败项为 #13 跨盘符 `relpath`，修复后 437/437 通过）。
+- `bash scripts/tests/test-context-dedup.sh` → **370 tests：370 pass / 0 fail**。
+- `PYTHONPATH=. python -m unittest tests.core.test_verify` → **23/23 pass**（#14/#15 修复后；修复前 4 fail）。
+- `PYTHONPATH=. python -m unittest discover -s tests/core -t .` → 298 tests：289 pass / 1 fail / 5 error / 3 skipped；`tests/memory` → 79 tests：70 pass / 1 fail / 8 error。残留失败已用合并前提交 `ef2d46c` 的 worktree 对照验证为**既有 Windows 环境问题**（见「六、已知边界」），非本次合并引入。
+- 真插件 + 真 `runtime.core`：`vc_state` → `{ mode: "fresh_start", phase: "S0 Idle", rev: 0 }`，`title=vibe S0 Idle`，并带 main 新增的 `injection_log`（enabled=true、base_path 为 Windows 反斜杠路径）→ Windows 启动器与 main 新字段同时成立。
+- `node --check .opencode/plugins/vibe-bridge.js` 与 `.opencode/context-dedup/core.js` → 0，无残留冲突标记。
+
 ## 六、已知边界
 
 - `runtime/exec`（`vc_exec`/`vc_diff`）尚未接线到插件；其 Windows 兼容性只做了代码审计，未做真机验证。
@@ -133,3 +146,9 @@ bash scripts/verify-symlinks.sh --host
   - 若将来需要原生支持：对 `.cmd/.bat` 候选改走 `%ComSpec% /d /s /c` 并逐参数引号转义；注意 cmd 的引号语义，需配独立测试后再合入。
 - 插件侧 `looksVerifiable` 是**乐观预检**（只挡最明显的不可验证引用），权威判定在 core `_reference_verifiable`；不一致时表现为多花一次 spawn 后拿到 core 的错误，不会误放行。
 - Git Bash 的 `$HOME` 与 PowerShell `$HOME` 指向同一目录（`C:\Users\allen_`），两条安装路径互不冲突。
+- **既有 Windows 测试失败（合并前 `ef2d46c` 已存在，2026-12-22 worktree 对照确认）**：
+  - `tests/core/test_hardening.py` 5 项 error：测试用 `Path.symlink_to()` 建符号链接，Windows 无 Developer Mode / 管理员权限时报 `WinError 1314`。
+  - `tests/core/test_recovery.py::test_v9_pending_strong_evidence_sha`：写 `hello\n` 在 Windows 文本模式变成 `hello\r\n`，与 `sha256(b"hello\n")` 不匹配。
+  - `tests/memory/test_memory_layers.py` 8 项 error：SQLite 连接未关闭时 `tempfile.TemporaryDirectory()` 清理报 `WinError 32`（POSIX 允许删除已打开文件，Windows 不允许）。
+  - `tests/memory/test_evolution_loop.py::test_generate_draft_with_required_sections`：本机私有规则库缺失导致自检 `fail`，草稿 `verification` 记为 `self-check-failed` 而非 `pending`。
+  - 这些属于测试对 POSIX 语义的假设 / 本机环境状态，不影响 main 新增功能（verify 门禁、viewer、提示词注入）在 Windows 上的运行。

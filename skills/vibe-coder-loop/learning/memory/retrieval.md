@@ -17,6 +17,12 @@ status: active
 >
 > **本机兜底**：`python3 backup/memory_tool.py search "<关键词>" --limit 5`（FTS5，只回 key + 摘要，默认排除分片；相对路径以 skill 根为基准）。`memory_search` 未暴露或不可用时优先用它，再退回 `memory_list(prefix=...) + memory_get`。
 
+## 候选排序（recall，推荐）
+
+`python3 backup/memory_tool.py recall "<任务描述>" --limit 5` → 带分数与理由的候选（FTS 排名 + key/tag 词元命中 + 类型先验 + 时效 + 使用次数；`stale` 降权）。`preflight --recall "<任务描述>"` 会在清单末尾附带同一排序。
+
+**分工**：路由表回答「**必须**召回什么」（强制清单），recall 回答「**还有哪些**值得读」（候选排序）。两者不互替：强制项仍用 `memory_get` 精确取值；recall 只补候选，命中域才读。质量基准 = `tests/memory/test_recall_quality.py`（recall@3 / MRR / stale 降权 / 分片排除）。
+
 ## 上下文感知路由表
 
 > 已下沉：`skill:learning/memory:query-router`（路由表全量 + 主动关联召回协议 Step 0-4 + 分级执行 + 注入格式，lightweight-queries 已并入本条目）。加载全文执行；条目不可用时以本文件（canonical）为准，不存在摘要降级。路由要点：代码事实 → CodeGraph；版本/模块/经验/偏好 → memory；pattern / skill: 规则条目用 `memory_list(prefix)`（FTS5 不匹配前缀 key）。

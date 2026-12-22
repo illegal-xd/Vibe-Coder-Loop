@@ -1,47 +1,11 @@
 /**
- * Host-neutral Error Purge core.
- *
- * Error Purge only considers a result a confirmed failure when the runtime
- * exposes structured failure state. For OpenCode that is:
- *   ToolPart.state.status === "error" && typeof state.error === "string"
- *
- * It never classifies a completed result as an error just because its output
- * contains words like "error" or "failed". Shell hard-failure detection is the
- * one text-based exception: it is on by default (`shellFailureDetection:
- * "error"`) for commands whose output is a verdict (builds, tests, scripts),
- * while inspection-only commands (`cat`, `grep`, `git log`, ...) are excluded
- * because their output is data. Set `shellFailureDetection: "ambiguous"` to
- * keep matches as "neither success nor error" (the old default). Completed
- * shell output is never assumed successful when the host's exit status is
- * unreliable.
- *
- * An earlier confirmed error is pruned only when:
- * - a later equivalent operation (same tool, canonical args, cwd/root)
- *   completed successfully; and
- * - no user-turn boundary blocks it (default: cross-turn is allowed; set
- *   `preserveAcrossUserTurns: true` for the old same-turn-only guard); and
- * - no state-changing tool ran between them (default); and
- * - the estimated error text is larger than the replacement placeholder.
- *
- * Repeated identical failures are a separate, medium-confidence rule: older
- * duplicates may be pruned while the newest equivalent failure is retained.
- * That rule crosses user turns by default (`preserveRepeatedFailuresAcrossUserTurns`
- * opts back into the strict guard) because the kept failure still carries the
- * same error text and arguments later in the conversation; only the turn-local
- * Rule 1 needs the same-turn guard, since a later success does not repeat the
- * error text. If no later evidence exists, the error is preserved.
- *
- * When a rule fires, the failed call's bulky input strings are redacted too
- * (parity with the reference implementation's "prune errored tool inputs").
- * This is lossless by construction: the surviving equivalent call carries the
- * same arguments, so the content still exists later in the conversation. The
- * error message itself is only replaced when that replacement is smaller.
- *
- * A turn-age rule (`staleInputAfterTurns`, default 4) redacts the input of
- * confirmed errors older than N assistant steps without touching the error
- * message. "Turn" is the `step-start` counter the reference implementation
- * uses (`purgeErrors.turns`); a long autonomous run is one user message but
- * many steps, so user-message age would never fire in practice.
+ * Host-neutral Error Purge core. A failure is confirmed only by structured
+ * failure state (`status: "error"`), a non-zero shell exit, or (default
+ * `shellFailureDetection: "error"`) a hard-failure marker for non-inspection
+ * shell commands. An earlier error is pruned only after a later equivalent
+ * success with no blocking turn/state-change/reference guard, when the
+ * placeholder is smaller. Repeated identical failures keep the newest copy;
+ * the opt-in turn-age rule redacts old failed inputs while keeping the error.
  */
 
 import {
@@ -80,19 +44,11 @@ export const DEFAULT_STALE_INPUT_PLACEHOLDER =
   `${PRUNE_MARKER} Failed call input omitted: the failure is older than the ` +
   "retention window. The failure status and error message are retained.";
 
-/** Shell tools whose completed state does not prove success in every host. */
 export const SHELL_TOOLS = Object.freeze(["bash"]);
-
 export const DEFAULT_SHELL_FAILURE_DETECTION = "error";
 export const SHELL_FAILURE_DETECTION_MODES = Object.freeze(["off", "ambiguous", "error"]);
 
-/**
- * Conservative hard-failure markers for completed shell output. These are
- * evidence that the call did not succeed; they are never used for formatting
- * or wording. Matches are treated as confirmed failures by default
- * (`shellFailureDetection: "error"`), except for inspection-only commands
- * whose output is data rather than a verdict (see `detectShellFailure`).
- */
+/** Conservative hard-failure markers for completed shell output. */
 export const DEFAULT_SHELL_FAILURE_PATTERNS = Object.freeze([
   /(?:^|\r?\n)(?:\/bin\/)?(?:ba|z|k|fi)?sh: [^\n]*: command not found(?:\r?\n|$)/,
   /(?:^|\r?\n)grep: [^\n]*: No such file or directory(?:\r?\n|$)/,
@@ -112,10 +68,7 @@ export const DEFAULT_SHELL_FAILURE_PATTERNS = Object.freeze([
   /(?:^|\r?\n)fatal: [^\n]+/,
 ]);
 
-/**
- * Input keys that identify *what* failed (paths, selectors, short labels).
- * They are small and diagnostically useful, so they are never redacted.
- */
+/** Identifying input keys that are small and diagnostically useful; never redacted. */
 const ERROR_INPUT_KEEP_KEYS = new Set([
   "filePath",
   "path",
@@ -136,18 +89,10 @@ const ERROR_INPUT_KEEP_KEYS = new Set([
   "name",
   "id",
   "description",
-  // Shell commands identify what failed; keep them so the pruned output still
-  // has diagnostic context.
   "command",
 ]);
 
-/**
- * Redact the bulky string values of a failed call's input. Returns null when
- * nothing is worth redacting, otherwise `{ input, savedTokens }`.
- *
- * Only top-level strings larger than the placeholder are replaced, so the
- * object shape and every identifying field stay intact.
- */
+/** Redact top-level bulky strings of a failed call input; null when nothing changes. */
 export function redactErrorInput(input, placeholder) {
   if (!isPlainObject(input)) return null;
   const placeholderUnits = textTokenUnits(placeholder);
@@ -168,8 +113,7 @@ export function redactErrorInput(input, placeholder) {
     }
     redacted[key] = value;
   }
-  if (!changed) return null;
-  return { input: redacted, savedTokens: Math.ceil(savedUnits) };
+  return changed ? { input: redacted, savedTokens: Math.ceil(savedUnits) } : null;
 }
 
 export const HIGH_CONFIDENCE = "high";
@@ -182,19 +126,12 @@ export function createErrorPurgeStats() {
     recordsTotal: 0,
     confirmedErrorCount: 0,
     ambiguousResultCount: 0,
-    // Completed shell records that cannot be trusted as successes because the
-    // host does not propagate a reliable exit status.
     unverifiedShellCount: 0,
-    // Completed shell records whose output matched an explicit hard-failure
-    // marker (classified as ambiguous or error according to the mode).
     shellFailureCount: 0,
     shellExitReliable: true,
     shellFailureDetection: DEFAULT_SHELL_FAILURE_DETECTION,
     candidateCount: 0,
     eligibleCount: 0,
-    // Candidates that have at least one later same-signature success. This is
-    // the funnel step between "eligible" and "marked": failures with no later
-    // equivalent success can never be pruned.
     potentialSupersedeCount: 0,
     markedCount: 0,
     plannedPruneCount: 0,
@@ -217,172 +154,104 @@ export function createErrorPurgeStats() {
 }
 
 function normalizeOptions(config = {}) {
-  const enabled = config.enabled !== false;
-  const rawReadOnly = Array.isArray(config.readOnlyTools)
-    ? config.readOnlyTools
-    : DEFAULT_READ_ONLY_TOOLS;
-  const rawMutation = Array.isArray(config.mutationTools)
-    ? config.mutationTools
-    : DEFAULT_MUTATION_TOOLS;
-  const rawWrite = Array.isArray(config.writeTools)
-    ? config.writeTools
-    : DEFAULT_WRITE_TOOLS;
-  const writeTools = new Set(
-    rawWrite.filter((tool) => typeof tool === "string" && tool.trim().length > 0),
-  );
-  const mutationTools = new Set(
-    rawMutation.filter((tool) => typeof tool === "string" && tool.trim().length > 0),
-  );
+  const list = (value, fallback) =>
+    (Array.isArray(value) ? value : fallback).filter(
+      (tool) => typeof tool === "string" && tool.trim().length > 0,
+    );
+  const rawMutation = list(config.mutationTools, DEFAULT_MUTATION_TOOLS);
+  const mutationTools = new Set(rawMutation);
   const readOnlyTools = new Set(
-    rawReadOnly
-      .filter((tool) => typeof tool === "string" && tool.trim().length > 0)
+    list(config.readOnlyTools, DEFAULT_READ_ONLY_TOOLS)
       .map((tool) => tool.trim())
       .filter((tool) => !mutationTools.has(tool)),
   );
-  const minSuccesses =
-    Number.isInteger(config.minSuccesses) && config.minSuccesses >= 1
-      ? config.minSuccesses
-      : 1;
-  const protectedTools = Array.isArray(config.protectedTools)
-    ? config.protectedTools.filter((tool) => typeof tool === "string" && tool.trim().length > 0)
-    : [];
-  const protectedFilePatterns = Array.isArray(config.protectedFilePatterns)
-    ? config.protectedFilePatterns.filter(
-        (pattern) => typeof pattern === "string" && pattern.trim().length > 0,
-      )
-    : [];
-  const staleInputAfterTurns =
-    Number.isInteger(config.staleInputAfterTurns) && config.staleInputAfterTurns > 0
-      ? config.staleInputAfterTurns
-      : 0;
-  // Host-neutral default is "trusted": hosts report a real exit status. On
-  // OpenCode this was measured (docs/context-dedup.md §4.8: 1,633 bash records,
-  // 95 with a non-zero exit), so the adapter passes no override. Set false only
-  // for a host that masks failures as exit 0.
-  const shellExitReliable = config.shellExitReliable !== false;
-  const shellFailureDetection = SHELL_FAILURE_DETECTION_MODES.includes(
-    config.shellFailureDetection,
-  )
-    ? config.shellFailureDetection
-    : DEFAULT_SHELL_FAILURE_DETECTION;
-  // Orders of parts the adapter could not address (a repeated call id). A
-  // read-only one cannot change state, so only the others become barriers.
-  const extraBarrierOrders = Array.isArray(config.extraBarrierOrders)
-    ? config.extraBarrierOrders
-        .filter((item) => item && Number.isFinite(item.order) && !readOnlyTools.has(item.tool))
-        .map((item) => item.order)
-    : [];
-
+  const keepStrings = (value) =>
+    Array.isArray(value)
+      ? value.filter((item) => typeof item === "string" && item.trim().length > 0)
+      : [];
   return {
-    enabled,
+    enabled: config.enabled !== false,
     placeholder: validPlaceholder(config.placeholder, DEFAULT_ERROR_PLACEHOLDER),
     duplicatePlaceholder: validPlaceholder(
       config.duplicatePlaceholder,
       DUPLICATE_ERROR_PLACEHOLDER,
     ),
-    inputPlaceholder: validPlaceholder(
-      config.inputPlaceholder,
-      DEFAULT_ERROR_INPUT_PLACEHOLDER,
-    ),
+    inputPlaceholder: validPlaceholder(config.inputPlaceholder, DEFAULT_ERROR_INPUT_PLACEHOLDER),
     staleInputPlaceholder: validPlaceholder(
       config.staleInputPlaceholder,
       DEFAULT_STALE_INPUT_PLACEHOLDER,
     ),
     readOnlyTools,
-    writeTools,
+    writeTools: new Set(list(config.writeTools, DEFAULT_WRITE_TOOLS)),
     barrierWriteTools: config.barrierWriteTools !== false,
-    // Rule 1 (a later success supersedes an earlier failure) may cross user
-    // turns by default, matching the config default (false). Set true to
-    // require the strict same-turn guard. Parsed with `=== true` so an omitted
-    // key means "don't preserve", consistent with
-    // `preserveRepeatedFailuresAcrossUserTurns` below and the config file.
     preserveAcrossUserTurns: config.preserveAcrossUserTurns === true,
-    // Rule 2 (repeated identical failures) keeps the newest identical failure,
-    // so the error text and its arguments are still present later. Crossing a
-    // user turn therefore loses nothing; only Rule 1 needs the turn guard
-    // because a later success does not repeat the error text.
     preserveRepeatedFailuresAcrossUserTurns:
       config.preserveRepeatedFailuresAcrossUserTurns === true,
     preserveOnStateChanges: config.preserveOnStateChanges !== false,
     pruneRepeatedFailures: config.pruneRepeatedFailures !== false,
-    minSuccesses,
+    minSuccesses:
+      Number.isInteger(config.minSuccesses) && config.minSuccesses >= 1
+        ? config.minSuccesses
+        : 1,
     redactInputPayload: config.redactInputPayload !== false,
-    staleInputAfterTurns,
-    shellExitReliable,
-    shellFailureDetection,
-    extraBarrierOrders,
-    protectedTools,
-    protectedFilePatterns,
+    staleInputAfterTurns:
+      Number.isInteger(config.staleInputAfterTurns) && config.staleInputAfterTurns > 0
+        ? config.staleInputAfterTurns
+        : 0,
+    shellExitReliable: config.shellExitReliable !== false,
+    shellFailureDetection: SHELL_FAILURE_DETECTION_MODES.includes(config.shellFailureDetection)
+      ? config.shellFailureDetection
+      : DEFAULT_SHELL_FAILURE_DETECTION,
+    extraBarrierOrders: Array.isArray(config.extraBarrierOrders)
+      ? config.extraBarrierOrders
+          .filter(
+            (item) => item && Number.isFinite(item.order) && !readOnlyTools.has(item.tool),
+          )
+          .map((item) => item.order)
+      : [],
+    protectedTools: keepStrings(config.protectedTools),
+    protectedFilePatterns: keepStrings(config.protectedFilePatterns),
   };
 }
 
-function userSegmentOf(record) {
-  return Number.isFinite(record?.userSegment) ? record.userSegment : 0;
+function hasCancellationMetadata(record) {
+  const metadata = record?.metadata;
+  return (
+    isPlainObject(metadata) &&
+    (metadata.cancelled === true || metadata.canceled === true || metadata.aborted === true)
+  );
 }
+
+const isShellTool = (tool) => typeof tool === "string" && SHELL_TOOLS.includes(tool);
 
 function isConfirmedError(record) {
   return (
-    record &&
-    record.status === "error" &&
+    record?.status === "error" &&
     typeof record.error === "string" &&
     record.error.trim().length > 0
   );
 }
 
-function hasCancellationMetadata(record) {
-  const metadata = record?.metadata;
-  if (!isPlainObject(metadata)) return false;
-  return (
-    metadata.cancelled === true ||
-    metadata.canceled === true ||
-    metadata.aborted === true
-  );
-}
-
-function isShellTool(tool) {
-  return typeof tool === "string" && SHELL_TOOLS.includes(tool);
-}
-
-/**
- * A completed shell call whose metadata reports a non-zero exit is a
- * confirmed failure. The bulky failed output (stderr/logs) is the payload
- * Error Purge may replace; the exit status and command are preserved.
- * Cancellation/abort metadata is not a command failure and is excluded.
- */
+/** Completed shell call with structured non-zero exit (cancellation excluded). */
 function isShellExitError(record) {
   return (
     !!record &&
     isShellTool(record.tool) &&
     record.status === "completed" &&
     !hasCancellationMetadata(record) &&
-    // Only structured failure state counts: a diagnostic string in `metadata`
-    // (stderr echo, warning note) is not an exit status.
     hasHardFailureMetadata(record.metadata)
   );
 }
 
-/**
- * Detect a hard shell failure encoded only in output. Only completed shell
- * records are considered; structured errors are handled before this check.
- * Inspection-only commands (`cat`, `grep`, `git log`, ...) print data, so a
- * line that looks like an error in a log file is content, not a failed
- * execution — they are never classified from output text.
- */
+/** Hard failure encoded only in output; inspection-only commands are data, not verdicts. */
 function detectShellFailure(record) {
-  if (!record || !isShellTool(record.tool) || record.status !== "completed") {
-    return false;
-  }
+  if (!record || !isShellTool(record.tool) || record.status !== "completed") return false;
   const output = typeof record.output === "string" ? record.output : "";
-  if (!output) return false;
-  if (isReadOnlyShellCommand(record.args?.command)) return false;
+  if (!output || isReadOnlyShellCommand(record.args?.command)) return false;
   return DEFAULT_SHELL_FAILURE_PATTERNS.some((pattern) => pattern.test(output));
 }
 
-/**
- * A completed shell call is not proof of success when the host does not
- * propagate a reliable exit status (OpenCode reports exit 0 for failures).
- * Such records must never act as a superseder.
- */
+/** Completed shell result is not proof of success when exit status is unreliable. */
 function isUnverifiedShellSuccess(record, options) {
   return (
     !options.shellExitReliable &&
@@ -395,15 +264,19 @@ function isUnverifiedShellSuccess(record, options) {
 
 /** Count orders with lowerExclusive < order < upperExclusive in O(log n). */
 function countBetween(sortedOrders, lowerExclusive, upperExclusive) {
-  let low = 0;
+  const firstGreater = (target) => {
+    let low = 0;
+    let high = sortedOrders.length;
+    while (low < high) {
+      const mid = (low + high) >>> 1;
+      if (sortedOrders[mid] <= target) low = mid + 1;
+      else high = mid;
+    }
+    return low;
+  };
+  const start = firstGreater(lowerExclusive);
+  let low = start;
   let high = sortedOrders.length;
-  while (low < high) {
-    const mid = (low + high) >>> 1;
-    if (sortedOrders[mid] <= lowerExclusive) low = mid + 1;
-    else high = mid;
-  }
-  const start = low;
-  high = sortedOrders.length;
   while (low < high) {
     const mid = (low + high) >>> 1;
     if (sortedOrders[mid] < upperExclusive) low = mid + 1;
@@ -412,28 +285,14 @@ function countBetween(sortedOrders, lowerExclusive, upperExclusive) {
   return low - start;
 }
 
-/**
- * A completed write changed the file even when metadata carries only
- * diagnostic text (a warning note or an stderr echo). For writes the call
- * status is the success authority; hard failure fields (exit, timeout,
- * cancellation) still disqualify it. Without this, a warning on an otherwise
- * successful write made it look like an unverifiable mutation instead of the
- * repair action (`barrierReason` depends on this distinction for read-only
- * candidates).
- */
+/** Completed write success: diagnostics don't veto it, hard failures do. */
 function isVerifiedWriteSuccess(record) {
   if (!record || record.status !== "completed") return false;
   if (typeof record.error === "string" && record.error.trim().length > 0) return false;
   return !hasHardFailureMetadata(record.metadata);
 }
 
-/**
- * Precompute the state-change timeline once. `stateChangeOrders` contains
- * every record that could block a supersession; `ordersBySignature` lets the
- * decision pass subtract retries of the candidate's own operation. This turns
- * the previous O(records) barrier scan per candidate/success pair into two
- * binary searches.
- */
+/** Precompute state-change/write-success timelines once. */
 function buildBarrierTimeline(records, options) {
   const stateChangeOrders = [];
   const writeSuccessOrders = [];
@@ -451,20 +310,14 @@ function buildBarrierTimeline(records, options) {
     }
     if (options.readOnlyTools.has(record.tool)) continue;
     if (options.writeTools.has(record.tool) && isVerifiedWriteSuccess(record)) {
-      // Kept separately as well: for a read-only candidate a recorded write is
-      // the repair action itself (see `barrierReason`), even though it still
-      // blocks candidates whose own state depends on the file content.
       writeSuccessOrders.push(record.order);
       if (!options.barrierWriteTools) continue;
     }
     stateChangeOrders.push(record.order);
   }
+  for (const order of options.extraBarrierOrders ?? []) stateChangeOrders.push(order);
   stateChangeOrders.sort((left, right) => left - right);
   writeSuccessOrders.sort((left, right) => left - right);
-  for (const order of options.extraBarrierOrders ?? []) {
-    stateChangeOrders.push(order);
-  }
-  stateChangeOrders.sort((left, right) => left - right);
   return { stateChangeOrders, writeSuccessOrders, ordersBySignature, invalidRecord };
 }
 
@@ -475,16 +328,21 @@ function barrierReason(candidate, newer, options, timeline) {
   if (all === 0) return "";
   const retries = timeline.ordersBySignature.get(candidate.signature) ?? [];
   let sameOperation = countBetween(retries, candidate.order, newer.order);
-  // A read-only candidate failed because the target was not readable yet. A
-  // confirmed write in between is the repair itself (create/fix the file), and
-  // the later success proves the repair worked. Treating it as a barrier made
-  // the most common recovery path (read fails -> write -> read succeeds)
-  // impossible to prune.
-  if (options.readOnlyTools.has(candidate.record?.tool)) {
-    sameOperation += countBetween(timeline.writeSuccessOrders, candidate.order, newer.order);
-  }
+  // For a read-only candidate, a confirmed write in between is the repair itself.
+  if (options.readOnlyTools.has(candidate.record?.tool)) sameOperation += countBetween(timeline.writeSuccessOrders, candidate.order, newer.order);
   return all > sameOperation ? "intervening_state_change" : "";
 }
+
+const validCommon = (record) =>
+  typeof record.tool === "string" &&
+  record.tool.length > 0 &&
+  typeof record.id === "string" &&
+  record.id.length > 0 &&
+  Number.isFinite(record.order) &&
+  isPlainObject(record.args) &&
+  record.env &&
+  typeof record.env.cwd === "string" &&
+  record.env.cwd.length > 0;
 
 function candidateError(record, stats, signature, options, source) {
   const field = source?.field === "output" ? "output" : "error";
@@ -504,11 +362,7 @@ function candidateError(record, stats, signature, options, source) {
     increment(stats.skippedReasons, "invalid_args");
     return null;
   }
-  if (
-    !record.env ||
-    typeof record.env.cwd !== "string" ||
-    record.env.cwd.length === 0
-  ) {
+  if (!record.env || typeof record.env.cwd !== "string" || record.env.cwd.length === 0) {
     increment(stats.skippedReasons, "missing_environment");
     return null;
   }
@@ -530,13 +384,12 @@ function candidateError(record, stats, signature, options, source) {
     increment(stats.skippedReasons, "invalid_args");
     return null;
   }
-
   return {
     record,
     signature,
     field,
     errorText: text,
-    userSegment: userSegmentOf(record),
+    userSegment: Number.isFinite(record?.userSegment) ? record.userSegment : 0,
     turn: Number.isFinite(record.turn) ? record.turn : 0,
     order: record.order,
     blockedReason: "",
@@ -546,27 +399,7 @@ function candidateError(record, stats, signature, options, source) {
 }
 
 function successRecord(record, stats, signature) {
-  if (typeof record.tool !== "string" || record.tool.length === 0) {
-    increment(stats.skippedReasons, "invalid_success");
-    return null;
-  }
-  if (typeof record.id !== "string" || record.id.length === 0) {
-    increment(stats.skippedReasons, "invalid_success");
-    return null;
-  }
-  if (!Number.isFinite(record.order)) {
-    increment(stats.skippedReasons, "invalid_success");
-    return null;
-  }
-  if (!isPlainObject(record.args)) {
-    increment(stats.skippedReasons, "invalid_success");
-    return null;
-  }
-  if (!record.env || typeof record.env.cwd !== "string" || record.env.cwd.length === 0) {
-    increment(stats.skippedReasons, "invalid_success");
-    return null;
-  }
-  if (!signature) {
+  if (!validCommon(record) || !signature) {
     increment(stats.skippedReasons, "invalid_success");
     return null;
   }
@@ -574,17 +407,11 @@ function successRecord(record, stats, signature) {
     record,
     signature,
     order: record.order,
-    userSegment: userSegmentOf(record),
+    userSegment: Number.isFinite(record?.userSegment) ? record.userSegment : 0,
   };
 }
 
-/**
- * Pure Error Purge rule engine.
- *
- * @param {Array<Record<string, unknown>>} records
- * @param {Record<string, unknown>} [config]
- * @returns {{ decisions: Array<Record<string, unknown>>, stats: ReturnType<typeof createErrorPurgeStats> }}
- */
+/** Pure Error Purge rule engine. */
 export function planErrorPurge(records, config = {}) {
   config = config ?? {};
   const options = normalizeOptions(config);
@@ -592,23 +419,23 @@ export function planErrorPurge(records, config = {}) {
   stats.enabled = options.enabled;
   stats.shellExitReliable = options.shellExitReliable;
   stats.shellFailureDetection = options.shellFailureDetection;
-
   if (!Array.isArray(records)) {
     increment(stats.skippedReasons, "invalid_input");
     return { decisions: [], stats };
   }
-
   stats.recordsTotal = records.length;
   if (!options.enabled) {
     increment(stats.skippedReasons, "disabled", records.length);
     return { decisions: [], stats };
   }
-
-  // First pass: classify and collect the tools that actually have confirmed
-  // errors. Successes of any other tool can never share an error signature, so
-  // their (possibly huge) arguments never need to be serialized.
+  // First pass: classify and collect tools that actually have confirmed errors.
   const classifications = new Array(records.length);
+  const shellExitFlags = new Array(records.length).fill(false);
+  const shellFailureFlags = new Array(records.length).fill(false);
   const candidateTools = new Set();
+  const addCandidateTool = (record) => {
+    if (typeof record.tool === "string" && record.tool.length > 0) candidateTools.add(record.tool);
+  };
   for (let index = 0; index < records.length; index += 1) {
     const record = records[index];
     if (!record || typeof record !== "object") {
@@ -619,39 +446,28 @@ export function planErrorPurge(records, config = {}) {
     if (isConfirmedError(record) && !hasCancellationMetadata(record)) {
       classifications[index] = "error";
       stats.confirmedErrorCount += 1;
-      if (typeof record.tool === "string" && record.tool.length > 0) {
-        candidateTools.add(record.tool);
-      }
+      addCandidateTool(record);
       continue;
     }
-
     const shellFailure = detectShellFailure(record);
-    // Structured exit status is stronger evidence than output text: a
-    // non-zero exit on a completed shell call is a confirmed failure, and the
-    // failed output is the payload that may be pruned.
-    if (isShellExitError(record)) {
+    const shellExit = isShellExitError(record);
+    shellFailureFlags[index] = shellFailure;
+    shellExitFlags[index] = shellExit;
+    // Structured exit status is stronger evidence than output text.
+    if (shellExit) {
       classifications[index] = "error";
       stats.confirmedErrorCount += 1;
       stats.shellFailureCount += 1;
-      if (typeof record.tool === "string" && record.tool.length > 0) {
-        candidateTools.add(record.tool);
-      }
+      addCandidateTool(record);
       continue;
     }
-    if (
-      shellFailure &&
-      options.shellFailureDetection === "error" &&
-      !hasCancellationMetadata(record)
-    ) {
+    if (shellFailure && options.shellFailureDetection === "error" && !hasCancellationMetadata(record)) {
       classifications[index] = "error";
       stats.confirmedErrorCount += 1;
       stats.shellFailureCount += 1;
-      if (typeof record.tool === "string" && record.tool.length > 0) {
-        candidateTools.add(record.tool);
-      }
+      addCandidateTool(record);
       continue;
     }
-
     if (isConfirmedSuccess(record)) {
       if (shellFailure && options.shellFailureDetection === "ambiguous") {
         classifications[index] = "ambiguous";
@@ -666,25 +482,15 @@ export function planErrorPurge(records, config = {}) {
       classifications[index] = "success";
       continue;
     }
-
     if (shellFailure) stats.shellFailureCount += 1;
     classifications[index] = "ambiguous";
   }
-
   const timeline = buildBarrierTimeline(records, options);
   const candidates = [];
   const successesBySignature = new Map();
-  // Diagnostic only: which tools ever produced a confirmed success and when.
-  // Bounded by the tools that actually have a confirmed error.
   const successOrdersByTool = new Map();
-
-  /**
-   * Register a record's operation signature so `barrierReason` can subtract
-   * retries of the candidate's own command. `ambiguous` / `unverified_shell`
-   * records never become candidates, but they are still barriers, so they must
-   * be registered too: otherwise one retry whose exit status is unproven makes
-   * an unrelated "intervening state change" out of the candidate's own retry.
-   */
+  // Register signatures of barriers too so retries of the candidate's own
+  // operation are subtracted from "intervening state change" counts.
   const registerSignature = (record) => {
     if (
       !Number.isFinite(record.order) ||
@@ -708,7 +514,6 @@ export function planErrorPurge(records, config = {}) {
     }
     return signature;
   };
-
   for (let index = 0; index < records.length; index += 1) {
     const record = records[index];
     const kind = classifications[index];
@@ -719,9 +524,6 @@ export function planErrorPurge(records, config = {}) {
       stats.ambiguousResultCount += 1;
       continue;
     }
-    // A confirmed error with a missing tool name is still reported by
-    // candidateError; everything else whose tool cannot match a candidate is
-    // irrelevant to Error Purge and is skipped without stringification.
     if (kind === "success" && !candidateTools.has(record.tool)) continue;
     if (kind === "error" && (typeof record.tool !== "string" || record.tool.length === 0)) {
       const candidate = candidateError(record, stats, "", options);
@@ -729,43 +531,26 @@ export function planErrorPurge(records, config = {}) {
       continue;
     }
     if (!candidateTools.has(record.tool)) continue;
-
     const signature = registerSignature(record);
-
     if (kind === "error") {
-      // A shell failure whose evidence lives in the output (structured non-zero
-      // exit, or a text marker promoted by `shellFailureDetection: "error"`)
-      // carries no `state.error`, so the candidate must read `output`. Reading
-      // `error` would always be empty and silently disable the text mode.
       const source =
-        isShellExitError(record) || detectShellFailure(record)
-          ? { field: "output" }
-          : undefined;
+        shellExitFlags[index] || shellFailureFlags[index] ? { field: "output" } : undefined;
       const candidate = candidateError(record, stats, signature, options, source);
       if (candidate) candidates.push(candidate);
       continue;
     }
-
     const success = successRecord(record, stats, signature);
     if (!success) continue;
     const list = successesBySignature.get(success.signature);
     if (list) list.push(success);
     else successesBySignature.set(success.signature, [success]);
-    let orders = successOrdersByTool.get(record.tool);
+    const orders = successOrdersByTool.get(record.tool);
     if (orders) orders.push(success.order);
     else successOrdersByTool.set(record.tool, [success.order]);
   }
-
-  for (const list of timeline.ordersBySignature.values()) {
-    list.sort((left, right) => left - right);
-  }
-
+  for (const list of timeline.ordersBySignature.values()) list.sort((a, b) => a - b);
   const decisions = [];
-  // Every candidate that at least one rule could prune. A Set keeps Rule 1
-  // (later equivalent success) and Rule 2 (repeated identical failure) from
-  // double counting the same record in the funnel.
   const prunableOrders = new Set();
-
   const decide = (
     candidate,
     keeper,
@@ -775,8 +560,6 @@ export function planErrorPurge(records, config = {}) {
     redactionOverride,
     inputPlaceholderOverride,
   ) => {
-    // The error message is only replaced when the replacement is smaller;
-    // redacting the input is a separate, independently profitable change.
     const errorSaved = estimateTokens(candidate.errorText) - estimateTokens(replacement);
     const replaceError = errorSaved > 0;
     const inputPlaceholder = inputPlaceholderOverride ?? options.inputPlaceholder;
@@ -807,8 +590,6 @@ export function planErrorPurge(records, config = {}) {
       estimatedTokensSaved,
     };
     if (redaction) {
-      // Reference, not a copy: the adapter verifies identity before applying
-      // and never duplicates the payload as a string.
       decision.expectedInput = candidate.record.args;
       decision.redactedInput = redaction.input;
       decision.inputPlaceholder = inputPlaceholder;
@@ -822,12 +603,10 @@ export function planErrorPurge(records, config = {}) {
     increment(stats.decisionKinds, kind);
     return true;
   };
-
   // Rule 1: a later equivalent success supersedes an earlier failure.
   for (const candidate of candidates) {
     const allSuccesses = successesBySignature.get(candidate.signature);
     if (!allSuccesses || allSuccesses.length === 0) {
-      // Diagnostic only: repeated identical failures (Rule 2) may still prune.
       if (!candidate.rule1Reason) {
         const orders = successOrdersByTool.get(candidate.record.tool) ?? [];
         candidate.rule1Reason = orders.some((order) => order > candidate.order)
@@ -836,23 +615,17 @@ export function planErrorPurge(records, config = {}) {
       }
       continue;
     }
-    const laterSuccesses = allSuccesses.filter(
-      (success) => success.order > candidate.order,
-    );
+    const laterSuccesses = allSuccesses.filter((success) => success.order > candidate.order);
     if (laterSuccesses.length === 0) {
       if (!candidate.rule1Reason) candidate.rule1Reason = "success_only_before_error";
       continue;
     }
     stats.potentialSupersedeCount += 1;
     prunableOrders.add(candidate.order);
-
     let blockedReason = "";
     const qualifying = [];
     for (const success of laterSuccesses) {
-      if (
-        options.preserveAcrossUserTurns &&
-        success.userSegment !== candidate.userSegment
-      ) {
+      if (options.preserveAcrossUserTurns && success.userSegment !== candidate.userSegment) {
         if (!blockedReason) blockedReason = "across_user_turn";
         continue;
       }
@@ -863,23 +636,22 @@ export function planErrorPurge(records, config = {}) {
       }
       qualifying.push(success);
     }
-
     if (qualifying.length >= options.minSuccesses) {
-      const keeper = qualifying[qualifying.length - 1];
-      decide(candidate, keeper, "superseded_by_success", HIGH_CONFIDENCE, options.placeholder);
+      decide(
+        candidate,
+        qualifying[qualifying.length - 1],
+        "superseded_by_success",
+        HIGH_CONFIDENCE,
+        options.placeholder,
+      );
     } else if (!blockedReason) {
       blockedReason = "insufficient_successes";
     }
-    if (!candidate.decided && blockedReason && !candidate.blockedReason) {
-      candidate.blockedReason = blockedReason;
-    }
+    if (!candidate.decided && blockedReason && !candidate.blockedReason) candidate.blockedReason = blockedReason;
   }
-
-  // Rule 2: repeated identical failures. Keep the newest equivalent failure.
-  // Nested maps avoid building `${signature}\0${errorText}` keys, which would
-  // copy potentially large error text for every candidate.
+  // Rule 2: repeated identical failures keep the newest equivalent failure.
   if (options.pruneRepeatedFailures) {
-    const groups = new Map(); // signature -> errorText -> candidates[]
+    const groups = new Map();
     for (const candidate of candidates) {
       if (candidate.decided) continue;
       let byError = groups.get(candidate.signature);
@@ -891,7 +663,6 @@ export function planErrorPurge(records, config = {}) {
       if (list) list.push(candidate);
       else byError.set(candidate.errorText, [candidate]);
     }
-
     for (const byError of groups.values()) {
       for (const group of byError.values()) {
         if (group.length < 2) continue;
@@ -901,8 +672,6 @@ export function planErrorPurge(records, config = {}) {
         for (const candidate of group.slice(0, -1)) {
           if (candidate.decided) continue;
           if (
-            // Rule 2 has its own guard: the kept failure repeats the same
-            // error text, so only an explicit opt-in should block it.
             options.preserveRepeatedFailuresAcrossUserTurns &&
             candidate.userSegment !== keeper.userSegment
           ) {
@@ -914,21 +683,13 @@ export function planErrorPurge(records, config = {}) {
             if (!candidate.blockedReason) candidate.blockedReason = barrier;
             continue;
           }
-          decide(
-            candidate,
-            keeper,
-            "duplicate_failure",
-            MEDIUM_CONFIDENCE,
-            options.duplicatePlaceholder,
-          );
+          decide(candidate, keeper, "duplicate_failure", MEDIUM_CONFIDENCE, options.duplicatePlaceholder);
         }
-        if (!keeper.decided && !keeper.blockedReason) {
-          keeper.blockedReason = "latest_failure_retained";
-        }
+        if (!keeper.decided && !keeper.blockedReason) keeper.blockedReason = "latest_failure_retained";
       }
     }
   } else {
-    const seen = new Map(); // signature -> Set(errorText)
+    const seen = new Map();
     for (const candidate of candidates) {
       if (candidate.decided) continue;
       let byError = seen.get(candidate.signature);
@@ -936,33 +697,20 @@ export function planErrorPurge(records, config = {}) {
         byError = new Set();
         seen.set(candidate.signature, byError);
       }
-      if (byError.has(candidate.errorText) && !candidate.blockedReason) {
-        candidate.blockedReason = "repeated_failures_disabled";
-      }
+      if (byError.has(candidate.errorText) && !candidate.blockedReason) candidate.blockedReason = "repeated_failures_disabled";
       byError.add(candidate.errorText);
     }
   }
-
-  // Optional third rule (parity with the reference implementation's turn-based
-  // purge): redact the input payload of confirmed errors older than N user
-  // turns while preserving the error message. Disabled by default so the
-  // default policy still requires positive evidence that the failure is dead.
+  // Optional turn-age rule: redact old failed inputs while keeping the error.
   if (options.redactInputPayload && options.staleInputAfterTurns > 0) {
     let latestTurn = 0;
     for (const record of records) {
-      if (record && Number.isFinite(record.turn)) {
-        latestTurn = Math.max(latestTurn, record.turn);
-      }
+      if (record && Number.isFinite(record.turn)) latestTurn = Math.max(latestTurn, record.turn);
     }
     for (const candidate of candidates) {
       if (candidate.decided) continue;
-      if (latestTurn - candidate.turn < options.staleInputAfterTurns) {
-        continue;
-      }
-      const redaction = redactErrorInput(
-        candidate.record.args,
-        options.staleInputPlaceholder,
-      );
+      if (latestTurn - candidate.turn < options.staleInputAfterTurns) continue;
+      const redaction = redactErrorInput(candidate.record.args, options.staleInputPlaceholder);
       if (!redaction) continue;
       if (
         decide(
@@ -979,7 +727,6 @@ export function planErrorPurge(records, config = {}) {
       }
     }
   }
-
   for (const candidate of candidates) {
     if (candidate.decided) continue;
     increment(
@@ -987,7 +734,6 @@ export function planErrorPurge(records, config = {}) {
       candidate.blockedReason || candidate.rule1Reason || "no_superseding_evidence",
     );
   }
-
   decisions.sort((left, right) => left.order - right.order);
   stats.candidateCount = candidates.length;
   stats.eligibleCount = candidates.length;

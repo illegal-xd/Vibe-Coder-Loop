@@ -1,5 +1,5 @@
 name: vibe-coder-loop
-version: "1.22.2"
+version: "1.24"
 type: engineering-agent
 
 description: >
@@ -157,5 +157,5 @@ architecture:
   rules:  怎么做（格式模板/检查清单/输出规范）
   policy: 不能做什么（安全约束/生命周期/置信度/优先级）
   learning: 怎么进化（反思/记忆/演化/指标；memory/ 分片 + skill-metrics）
-  tools:  确定性执行（backup/memory_tool.py：preflight 加载计划 / artifact 结果外置 / touch 消费回写 / metrics 指标聚合 / check-keys 映射校验 / backup·restore·verify·list 快照）
+  tools:  确定性执行（backup/memory_tool.py：preflight 加载计划 / recall 召回排序 / artifact 结果外置 / touch 消费回写 / metrics 指标聚合 / check-keys 映射校验 / backup·restore·verify·list 快照；runtime.core：spec-check 需求卡 / verify 验证门禁 / stage-audit 阶段契约 / check-protocol 协议一致性）
   load_plan:  加载计划的机器可读副本（load_plan.json：core/levels/profiles + level_stages 阶段集 + stage_sections 阶段→章节映射；人读事实源 = SKILL.md 两表，冲突以 SKILL.md 为准）

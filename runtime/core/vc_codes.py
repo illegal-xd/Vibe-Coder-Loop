@@ -49,6 +49,10 @@ CHECKPOINT_CORRUPT = "CHECKPOINT_CORRUPT"
 CHECKPOINT_SCHEMA_AHEAD = "CHECKPOINT_SCHEMA_AHEAD"
 CHECKPOINT_WRITE_FAILED = "CHECKPOINT_WRITE_FAILED"
 PROTOCOL_DRIFT = "PROTOCOL_DRIFT"
+STAGE_CONTRACT_DRIFT = "STAGE_CONTRACT_DRIFT"
+SPEC_CARD_INVALID = "SPEC_CARD_INVALID"
+VERIFY_FAILED = "VERIFY_FAILED"
+VERIFY_PROFILE_MISSING = "VERIFY_PROFILE_MISSING"
 PHASE_TRANSITION_MISSING = "PHASE_TRANSITION_MISSING"
 
 # 运行期警告（非 fail-closed，未登记为正式 VC 码）
@@ -88,6 +92,10 @@ RUNTIME_CODES = frozenset(
         CHECKPOINT_SCHEMA_AHEAD,
         CHECKPOINT_WRITE_FAILED,
         PROTOCOL_DRIFT,
+        STAGE_CONTRACT_DRIFT,
+        SPEC_CARD_INVALID,
+        VERIFY_FAILED,
+        VERIFY_PROFILE_MISSING,
         PHASE_TRANSITION_MISSING,
         STATE_TRACKED_BY_GIT,
         ENV_ERROR,
@@ -115,6 +123,9 @@ FAIL_CLOSED = frozenset(
         CHECKPOINT_DEGRADED,
         CHECKPOINT_FOREIGN,
         PROTOCOL_DRIFT,
+        STAGE_CONTRACT_DRIFT,
+        VERIFY_FAILED,
+        SPEC_CARD_INVALID,
     }
 )
 
@@ -148,6 +159,10 @@ NEXT_ACTIONS: dict[str, str] = {
     CHECKPOINT_SCHEMA_AHEAD: "按新版协议手动恢复；Core 不写入",
     CHECKPOINT_WRITE_FAILED: "检查目录权限或磁盘后重试；可手动维护状态",
     PROTOCOL_DRIFT: "同步代码表或修正事实源，再跑 check-protocol",
+    STAGE_CONTRACT_DRIFT: "修正阶段价值契约或对应阶段产出，再跑 stage-audit",
+    SPEC_CARD_INVALID: "修正验收标准（每条一种验证方式 + 具体目标）后重跑 spec-check",
+    VERIFY_FAILED: "修复失败项后重跑 verify；不得以自报结果替代",
+    VERIFY_PROFILE_MISSING: "在 .vibe-kernel/verify.json 声明 typecheck/lint/test/build 命令",
     PHASE_TRANSITION_MISSING: "若已出口则调用 vc_transition 并传 exit_checklist",
     STATE_TRACKED_BY_GIT: "git rm --cached 该状态文件（Core 不执行 git 写操作）",
     ENV_ERROR: "命令不存在或环境不可用；修正命令/PATH 后重试（不消耗 Loop）",

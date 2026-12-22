@@ -231,4 +231,14 @@ def check_policy(
 
 def parse_command_string(s: str) -> list[str]:
     """把命令字符串拆成 argv（shlex），用于用户从 CLI 传入的场景。"""
-    return shlex.split(s, posix=(sys.platform != "win32"))
+    parts = shlex.split(s, posix=(sys.platform != "win32"))
+    if sys.platform != "win32":
+        return parts
+    # Windows: shlex 以 posix=False 拆分以保留路径中的反斜杠，但会留下包裹
+    # 参数的引号。若把 `"import sys; sys.exit(3)"` 原样传给 `python -c`，
+    # Python 只会把它当字符串字面量执行（退出码 0），失败命令会被误判为
+    # 成功。这里只剥离成对的首尾引号，不改变未加引号 token 的内容。
+    argv = []
+    for part in parts:
+        argv.append(part[1:-1] if len(part) >= 2 and part[0] == part[-1] and part[0] in "\"'" else part)
+    return argv
