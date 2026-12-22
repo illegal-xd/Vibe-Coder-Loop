@@ -119,6 +119,20 @@ check_host_link() {
     return 0
   fi
   if [ ! -L "$link" ]; then
+    # Windows: a directory junction on the parent (e.g. ~/.config/opencode/agent
+    # -> <repo>/kernel) makes the file itself a regular file while still
+    # tracking the repository version. Accept it when the resolved child equals
+    # the expected target.
+    local parent base parent_resolved
+    parent="$(dirname "$link")"
+    base="$(basename "$link")"
+    if [ -L "$parent" ]; then
+      parent_resolved="$(resolve_path "$parent" 2>/dev/null || true)"
+      if [ -n "$parent_resolved" ] && [ -n "$expected" ] && [ "$parent_resolved/$base" = "$expected" ]; then
+        ok "$label -> $parent_resolved/$base (via parent junction: $parent)"
+        return 0
+      fi
+    fi
     warn "$label 不是软链（复制安装可忽略）: $link"
     [ -r "$link" ] && ok "$label 可读: $link"
     return 0

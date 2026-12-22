@@ -14,7 +14,7 @@
 | 仓库路径 | `D:\allen_\Documents\github\Vibe-Coder-Loop` |
 | opencode | 1.18.23（`D:\Program Files\node\opencode.ps1`） |
 | 全局配置 | `C:\Users\allen_\.config\opencode\opencode.json` |
-| 全局 agent | `C:\Users\allen_\.config\opencode\agent\Vibe Coder.md` |
+| 全局 agent | `C:\Users\allen_\.config\opencode\agent`（junction → 本仓库 `kernel`）下的 `Vibe Coder.md` |
 | 外部 Skill 目录 | `C:\Users\allen_\.agents\skills`（junction） |
 | OpenCode Skill 目录 | `C:\Users\allen_\.config\opencode\skills`（junction） |
 | Python | 3.12.4；`python` / `py` 可用，**`python3` 不可用**（Microsoft Store 别名 stub，spawn 返回 9009） |
@@ -40,6 +40,7 @@
 | 13 | `scripts/token-usage/export_card_data.py` | `os.path.relpath(OUT_FILE, ROOT)` 直接用于日志 | 捕获 `ValueError` 并降级为 `os.path.abspath(OUT_FILE)` | Windows 下输出文件常落在 `%TEMP%`（C:）而仓库在 D:，跨盘符 `relpath` 抛 `ValueError` → main 的 `export-card.test.mjs` 失败。仅影响日志文案，不影响导出数据 |
 | 14 | `runtime/exec/policy.py`（`parse_command_string`） | Windows 用 `shlex.split(..., posix=False)`，保留包裹参数的引号 | 解析后剥离成对首尾引号（仍是 `posix=False`，保留路径反斜杠） | `python3 -c "import sys; sys.exit(3)"` 带引号传给 `-c` 时会被 Python 当作字符串字面量执行（退出码 0）→ main 新增的 verify 门禁把失败命令误判为成功。修复后 `tests/core/test_verify.py` 23/23 通过 |
 | 15 | `runtime/core/verify.py`（`parse_profile`） | `os.path.isabs(cwd)` 在 Windows 对 `/etc` 返回 False | 增 `cwd.startswith(("/", "\\"))` 判定 | POSIX 风格绝对路径可绕过「cwd 必须在项目内」门禁；与 #14 同批修复 |
+| 16 | `scripts/verify-symlinks.sh`（`check_host_link`） | 只检查目标文件本身是否为软链 | 文件非软链时，若父目录是软链/junction 且解析后的子路径等于预期目标，也判 PASS | Windows 无管理员权限时不能给单个文件建符号链接（`WinError 1314`），改用 `agent/` 目录 junction 指向 `kernel/` 后仍应 PASS=23 FAIL=0 WARN=0 |
 
 ### 审计后确认「无需修改」的项
 
@@ -57,7 +58,7 @@
 |---|---|
 | `~/.agents/skills/{vibe-coder-loop,delx-memory-protocol,skill-authoring}` | 旧 junction 指向 `D:\allen_\Documents\code\obsidian\raw\ai\skills\*`；已重建为本仓库 `skills\<name>`（只删 junction，未动目标目录） |
 | `~/.config/opencode/skills/<name>` | 新建 junction → 本仓库 `skills\<name>` |
-| `~/.config/opencode/agent/Vibe Coder.md` | 用 `kernel/Vibe Coder.md` 替换；旧文件备份为 `Vibe Coder.md.bak-20261111` |
+| `~/.config/opencode/agent/Vibe Coder.md` | 2026-11-11 用 `kernel/Vibe Coder.md` 复制替换并留备份 `Vibe Coder.md.bak-20261111`；2026-12-22 将整个 `agent/` 改为 junction → 本仓库 `kernel/`，实时跟随仓库最新版，旧目录（含 11-11 旧副本与 `.bak-20261111`）移入回收站，另留恢复备份 `~/.config/opencode/agent-prompt-backup-20261222/` |
 | `~/.config/opencode/opencode.json` | 新增 `plugin` 数组，按 `file:///D:/...` 注册 `vibe-bridge.js` / `vibe-context-dedup.js`；改前备份 `opencode.json.bak-20261111` |
 
 > 旧 junction 目标是本机历史副本（obsidian 目录），不属于本仓库资产；仅解除引用，未删除。
@@ -133,6 +134,11 @@ bash scripts/verify-symlinks.sh --host
 - 真插件 + 真 `runtime.core`：`vc_state` → `{ mode: "fresh_start", phase: "S0 Idle", rev: 0 }`，`title=vibe S0 Idle`，并带 main 新增的 `injection_log`（enabled=true、base_path 为 Windows 反斜杠路径）→ Windows 启动器与 main 新字段同时成立。
 - `node --check .opencode/plugins/vibe-bridge.js` 与 `.opencode/context-dedup/core.js` → 0，无残留冲突标记。
 
+宿主软链收尾（2026-12-22，`agent/` 改为 junction 后）：
+
+- `bash scripts/verify-symlinks.sh --host` → **PASS=23 FAIL=0 WARN=0**（#16 识别父目录 junction，Agent Prompt 解析到 `/d/allen_/Documents/github/Vibe-Coder-Loop/kernel/Vibe Coder.md`）。
+- `sha256sum "~/.config/opencode/agent/Vibe Coder.md"` 与 `kernel/Vibe Coder.md` 一致；`opencode debug agent "Vibe Coder"` 正常解析，插件列表仍为两个 `file:///` 路径。
+
 ## 六、已知边界
 
 - `runtime/exec`（`vc_exec`/`vc_diff`）尚未接线到插件；其 Windows 兼容性只做了代码审计，未做真机验证。
@@ -146,6 +152,7 @@ bash scripts/verify-symlinks.sh --host
   - 若将来需要原生支持：对 `.cmd/.bat` 候选改走 `%ComSpec% /d /s /c` 并逐参数引号转义；注意 cmd 的引号语义，需配独立测试后再合入。
 - 插件侧 `looksVerifiable` 是**乐观预检**（只挡最明显的不可验证引用），权威判定在 core `_reference_verifiable`；不一致时表现为多花一次 spawn 后拿到 core 的错误，不会误放行。
 - Git Bash 的 `$HOME` 与 PowerShell `$HOME` 指向同一目录（`C:\Users\allen_`），两条安装路径互不冲突。
+- 本机为非提权的管理员组（deny-only SID），`New-Item -ItemType SymbolicLink` 建**文件**符号链接报「需要管理员权限」；`New-Item -ItemType Junction` 建**目录**联接无需提权，因此 `agent/` 采用目录 junction 指向 `kernel/`，等效于实时软链。
 - **既有 Windows 测试失败（合并前 `ef2d46c` 已存在，2026-12-22 worktree 对照确认）**：
   - `tests/core/test_hardening.py` 5 项 error：测试用 `Path.symlink_to()` 建符号链接，Windows 无 Developer Mode / 管理员权限时报 `WinError 1314`。
   - `tests/core/test_recovery.py::test_v9_pending_strong_evidence_sha`：写 `hello\n` 在 Windows 文本模式变成 `hello\r\n`，与 `sha256(b"hello\n")` 不匹配。
