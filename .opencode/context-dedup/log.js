@@ -1,9 +1,7 @@
 /**
- * Aggregate-only JSONL logging.
- *
- * The log deliberately excludes tool inputs, tool outputs, file paths, session
- * ids, and credentials. It records only counters, reasons, durations, and
- * clearly-labelled token estimates.
+ * Aggregate-only JSONL logging: counters, reasons, durations and token
+ * estimates. Tool inputs/outputs, file paths, session ids and credentials are
+ * never recorded. Writes are serialized in-process so rotation cannot race.
  */
 
 import { appendFile, mkdir, rename, stat } from "node:fs/promises";
@@ -13,184 +11,134 @@ import path from "node:path";
 import { isTruthy } from "./config.js";
 import { DEDUP_RULES_REVISION } from "./core.js";
 
-function expandHome(value) {
+const expandHome = (value) => {
   if (typeof value !== "string") return value;
   if (value === "~") return os.homedir();
-  if (value.startsWith("~/") || value.startsWith("~\\")) {
-    return path.join(os.homedir(), value.slice(2));
-  }
-  return value;
-}
+  return value.startsWith("~/") || value.startsWith("~\\")
+    ? path.join(os.homedir(), value.slice(2))
+    : value;
+};
 
 function resolveLogPath(config, directory) {
   const configured = config?.log?.path;
-  if (typeof configured === "string" && configured.trim().length > 0) {
-    return path.resolve(directory, expandHome(configured.trim()));
-  }
+  if (typeof configured === "string" && configured.trim().length > 0) return path.resolve(directory, expandHome(configured.trim()));
   return path.join(os.homedir(), ".vibe-loop", "context-dedup", "events.jsonl");
 }
 
 function compactReasons(reasons) {
-  if (!reasons || typeof reasons !== "object") return {};
   const result = {};
-  for (const [key, value] of Object.entries(reasons)) {
-    if (Number.isFinite(value) && value > 0) result[key] = value;
-  }
+  if (!reasons || typeof reasons !== "object") return result;
+  for (const [key, value] of Object.entries(reasons)) if (Number.isFinite(value) && value > 0) result[key] = value;
   return result;
 }
 
 function sanitizeError(value) {
-  if (typeof value !== "string") return "unknown_error";
-  return value.replace(/\s+/g, " ").trim().slice(0, 240);
+  return typeof value === "string"
+    ? value.replace(/\s+/g, " ").trim().slice(0, 240)
+    : "unknown_error";
 }
 
+const num = (value) => Number(value) || 0;
+
+function copyCounts(out, stats, keys) {
+  for (const key of keys) out[key] = num(stats[key]);
+  return out;
+}
+
+const BASE_COUNT_KEYS = [
+  "recordsTotal", "candidateCount", "eligibleCount", "markedCount", "changedCount",
+  "plannedPruneCount", "wouldPruneCount", "prunedCount", "preservedCount",
+  "highConfidencePruneCount",
+];
+
 function sanitizeBaseStrategyStats(stats) {
-  return {
+  const out = {
     enabled: stats.enabled === true,
     preview: stats.preview === true,
     changed: stats.changed === true,
-    recordsTotal: Number(stats.recordsTotal) || 0,
-    candidateCount: Number(stats.candidateCount) || 0,
-    eligibleCount: Number(stats.eligibleCount) || 0,
-    markedCount: Number(stats.markedCount) || 0,
-    changedCount: Number(stats.changedCount) || 0,
-    plannedPruneCount: Number(stats.plannedPruneCount) || 0,
-    wouldPruneCount: Number(stats.wouldPruneCount) || 0,
-    prunedCount: Number(stats.prunedCount) || 0,
-    preservedCount: Number(stats.preservedCount) || 0,
-    highConfidencePruneCount: Number(stats.highConfidencePruneCount) || 0,
-    decisionKinds: compactReasons(stats.decisionKinds),
-    skippedReasons: compactReasons(stats.skippedReasons),
-    durationMs: Number.isFinite(stats.durationMs) ? stats.durationMs : null,
-    tokenSavingsEstimated: Number(stats.tokenSavingsEstimated) || 0,
-    tokenSavingsEstimatedIfApplied: Number(stats.tokenSavingsEstimatedIfApplied) || 0,
-    tokenCounting: typeof stats.tokenCounting === "string" ? stats.tokenCounting : "unknown",
-    actualTokenSavings: null,
-    outputBytesRemovedActual: Number(stats.outputBytesRemovedActual) || 0,
-    error: typeof stats.error === "string" ? sanitizeError(stats.error) : undefined,
   };
+  copyCounts(out, stats, BASE_COUNT_KEYS);
+  out.decisionKinds = compactReasons(stats.decisionKinds);
+  out.skippedReasons = compactReasons(stats.skippedReasons);
+  out.durationMs = Number.isFinite(stats.durationMs) ? stats.durationMs : null;
+  out.tokenSavingsEstimated = num(stats.tokenSavingsEstimated);
+  out.tokenSavingsEstimatedIfApplied = num(stats.tokenSavingsEstimatedIfApplied);
+  out.tokenCounting = typeof stats.tokenCounting === "string" ? stats.tokenCounting : "unknown";
+  out.actualTokenSavings = null;
+  out.outputBytesRemovedActual = num(stats.outputBytesRemovedActual);
+  out.error = typeof stats.error === "string" ? sanitizeError(stats.error) : undefined;
+  return out;
 }
+
+const ERROR_PURGE_COUNT_KEYS = [
+  "confirmedErrorCount", "ambiguousResultCount", "unverifiedShellCount",
+  "shellFailureCount", "potentialSupersedeCount", "mediumConfidencePruneCount",
+  "inputRedactedCount",
+];
 
 function sanitizeErrorPurgeStats(stats) {
   if (!stats || typeof stats !== "object") return null;
-  return {
-    ...sanitizeBaseStrategyStats(stats),
-    confirmedErrorCount: Number(stats.confirmedErrorCount) || 0,
-    ambiguousResultCount: Number(stats.ambiguousResultCount) || 0,
-    unverifiedShellCount: Number(stats.unverifiedShellCount) || 0,
-    shellFailureCount: Number(stats.shellFailureCount) || 0,
-    shellExitReliable: stats.shellExitReliable === true,
-    shellFailureDetection:
-      typeof stats.shellFailureDetection === "string"
-        ? stats.shellFailureDetection
-        : "unknown",
-    potentialSupersedeCount: Number(stats.potentialSupersedeCount) || 0,
-    mediumConfidencePruneCount: Number(stats.mediumConfidencePruneCount) || 0,
-    inputRedactedCount: Number(stats.inputRedactedCount) || 0,
-  };
+  const out = { ...sanitizeBaseStrategyStats(stats) };
+  copyCounts(out, stats, ERROR_PURGE_COUNT_KEYS);
+  out.shellExitReliable = stats.shellExitReliable === true;
+  out.shellFailureDetection =
+    typeof stats.shellFailureDetection === "string" ? stats.shellFailureDetection : "unknown";
+  return out;
 }
+
+const SUPERSEDE_COUNT_KEYS = [
+  "confirmedWriteCount", "ambiguousResultCount", "observedReadCount",
+  "readCandidateCount", "confirmedReadCount", "fullReadCount",
+  "ambiguousWriteCount", "fileMatchCount", "writeChainMatchCount",
+  "writeChainOrderFallbackCount", "versionVerifiedCount", "orderFallbackAvailableCount",
+];
 
 function sanitizeSupersedeWritesStats(stats) {
   if (!stats || typeof stats !== "object") return null;
-  return {
-    ...sanitizeBaseStrategyStats(stats),
-    confirmedWriteCount: Number(stats.confirmedWriteCount) || 0,
-    ambiguousResultCount: Number(stats.ambiguousResultCount) || 0,
-    observedReadCount: Number(stats.observedReadCount) || 0,
-    readCandidateCount: Number(stats.readCandidateCount) || 0,
-    confirmedReadCount: Number(stats.confirmedReadCount) || 0,
-    fullReadCount: Number(stats.fullReadCount) || 0,
-    ambiguousWriteCount: Number(stats.ambiguousWriteCount) || 0,
-    fileMatchCount: Number(stats.fileMatchCount) || 0,
-    writeChainMatchCount: Number(stats.writeChainMatchCount) || 0,
-    writeChainOrderFallbackCount: Number(stats.writeChainOrderFallbackCount) || 0,
-    versionVerifiedCount: Number(stats.versionVerifiedCount) || 0,
-    readRejectedReasons: compactReasons(stats.readRejectedReasons),
-    orderFallbackAvailableCount: Number(stats.orderFallbackAvailableCount) || 0,
-  };
+  const out = { ...sanitizeBaseStrategyStats(stats) };
+  copyCounts(out, stats, SUPERSEDE_COUNT_KEYS);
+  out.readRejectedReasons = compactReasons(stats.readRejectedReasons);
+  return out;
 }
 
+const STATS_COUNT_KEYS = [
+  "recordsTotal", "candidateCount", "eligibleCount", "duplicateGroupCount",
+  "duplicateCandidateCount", "uniqueSignatureCount", "sameSignatureDifferentOutputCount",
+  "sameSignatureDifferentOutputGroups", "readWindowCandidateCount",
+  "readWindowCollapseCount", "markedCount", "changedCount", "plannedPruneCount",
+  "wouldPruneCount", "prunedCount", "tokenSavingsEstimated",
+  "tokenSavingsEstimatedIfApplied", "outputBytesRemovedActual",
+];
+
 function sanitizeStats(stats) {
-  return {
+  const out = {
     event: "transform",
     rulesRevision: DEDUP_RULES_REVISION,
     enabled: stats.enabled === true,
     deduplicationEnabled: stats.deduplicationEnabled === true,
     preview: stats.preview === true,
     changed: stats.changed === true,
-    recordsTotal: Number(stats.recordsTotal) || 0,
-    candidateCount: Number(stats.candidateCount) || 0,
-    eligibleCount: Number(stats.eligibleCount) || 0,
-    duplicateGroupCount: Number(stats.duplicateGroupCount) || 0,
-    duplicateCandidateCount: Number(stats.duplicateCandidateCount) || 0,
-    uniqueSignatureCount: Number(stats.uniqueSignatureCount) || 0,
-    sameSignatureDifferentOutputCount:
-      Number(stats.sameSignatureDifferentOutputCount) || 0,
-    sameSignatureDifferentOutputGroups:
-      Number(stats.sameSignatureDifferentOutputGroups) || 0,
     turnFallback: stats.turnFallback === true,
-    readWindowCandidateCount: Number(stats.readWindowCandidateCount) || 0,
-    readWindowCollapseCount: Number(stats.readWindowCollapseCount) || 0,
-    repeatedTargets: Array.isArray(stats.repeatedTargets)
-      ? stats.repeatedTargets
-          .slice(0, 5)
-          .map((item) => ({
-            target: typeof item?.target === "string" ? item.target.slice(0, 240) : "",
-            count: Number(item?.count) || 0,
-          }))
-      : [],
-    markedCount: Number(stats.markedCount) || 0,
-    changedCount: Number(stats.changedCount) || 0,
-    plannedPruneCount: Number(stats.plannedPruneCount) || 0,
-    wouldPruneCount: Number(stats.wouldPruneCount) || 0,
-    prunedCount: Number(stats.prunedCount) || 0,
-    skippedReasons: compactReasons(stats.skippedReasons),
-    durationMs: Number.isFinite(stats.durationMs) ? stats.durationMs : null,
-    tokenSavingsEstimated: Number(stats.tokenSavingsEstimated) || 0,
-    tokenSavingsEstimatedIfApplied: Number(stats.tokenSavingsEstimatedIfApplied) || 0,
-    tokenCounting: typeof stats.tokenCounting === "string" ? stats.tokenCounting : "unknown",
-    actualTokenSavings: null,
-    outputBytesRemovedActual: Number(stats.outputBytesRemovedActual) || 0,
-    error: typeof stats.error === "string" ? sanitizeError(stats.error) : undefined,
-    errorPurge: sanitizeErrorPurgeStats(stats.errorPurge),
-    supersedeWrites: sanitizeSupersedeWritesStats(stats.supersedeWrites),
   };
+  copyCounts(out, stats, STATS_COUNT_KEYS);
+  out.repeatedTargets = Array.isArray(stats.repeatedTargets)
+    ? stats.repeatedTargets.slice(0, 5).map((item) => ({
+        target: typeof item?.target === "string" ? item.target.slice(0, 240) : "",
+        count: num(item?.count),
+      }))
+    : [];
+  out.skippedReasons = compactReasons(stats.skippedReasons);
+  out.durationMs = Number.isFinite(stats.durationMs) ? stats.durationMs : null;
+  out.tokenCounting = typeof stats.tokenCounting === "string" ? stats.tokenCounting : "unknown";
+  out.actualTokenSavings = null;
+  out.error = typeof stats.error === "string" ? sanitizeError(stats.error) : undefined;
+  out.errorPurge = sanitizeErrorPurgeStats(stats.errorPurge);
+  out.supersedeWrites = sanitizeSupersedeWritesStats(stats.supersedeWrites);
+  return out;
 }
 
-async function rotateIfNeeded(file, maxBytes, incomingBytes) {
-  const size = await currentSize(file);
-  if (size + incomingBytes <= maxBytes) return true;
-  // All archive slots were already found occupied; do not stat them again on
-  // every append. Logging continues in the active file (never overwrite).
-  if (rotationExhausted.has(file)) return true;
-
-  for (let index = 1; index <= MAX_ARCHIVES; index += 1) {
-    const archive = `${file}.${index}`;
-    try {
-      await stat(archive);
-      // Slot taken by a file the user may own; try the next one.
-      continue;
-    } catch {
-      // Free slot.
-    }
-    try {
-      await rename(file, archive);
-      fileSizes.set(file, 0);
-    } catch {
-      // Rename failed (permissions, cross-device, or the file vanished).
-      // Keep appending instead of dropping diagnostics.
-    }
-    return true;
-  }
-  // Every archive slot exists: keep appending to the active file rather than
-  // silently disabling logging for the rest of the session. Existing files are
-  // never overwritten or deleted.
-  rotationExhausted.add(file);
-  return true;
-}
-
-// Process-local caches. `directoryReady` avoids one mkdir syscall per request;
-// `fileSizes` avoids one stat per request by tracking appended bytes.
+// Process-local caches: directoryReady avoids one mkdir per request; fileSizes
+// avoids one stat per request by tracking appended bytes.
 const directoryReady = new Set();
 const fileSizes = new Map();
 const rotationExhausted = new Set();
@@ -215,12 +163,30 @@ async function ensureDirectory(dir) {
   directoryReady.add(dir);
 }
 
-/**
- * Append one aggregate record. Never throws; logging must not break a model
- * request. `env` mirrors the plugin's injected environment seam so an embedder
- * that disables logging through `input.env` is honoured here too.
- */
-export async function appendStats({ directory, config, configError, env = process.env }, stats) {
+async function rotateIfNeeded(file, maxBytes, incomingBytes) {
+  if ((await currentSize(file)) + incomingBytes <= maxBytes) return;
+  if (rotationExhausted.has(file)) return;
+  for (let index = 1; index <= MAX_ARCHIVES; index += 1) {
+    const archive = `${file}.${index}`;
+    try {
+      await stat(archive);
+      continue; // slot taken by a user-owned file; never overwrite
+    } catch {
+      // free slot
+    }
+    try {
+      await rename(file, archive);
+      fileSizes.set(file, 0);
+    } catch {
+      // rename failed; keep appending instead of dropping diagnostics
+    }
+    return;
+  }
+  // Every archive slot exists: keep appending to the active file.
+  rotationExhausted.add(file);
+}
+
+async function appendStatsInner({ directory, config, configError, env = process.env }, stats) {
   try {
     if (isTruthy(env.VIBE_CONTEXT_DEDUP_LOG_DISABLED)) return;
     if (!config?.log?.enabled) return;
@@ -236,31 +202,30 @@ export async function appendStats({ directory, config, configError, env = proces
     ) {
       return;
     }
-
     const file = resolveLogPath(config, directory);
-    const maxBytes = Number.isInteger(config.log.maxBytes)
-      ? config.log.maxBytes
-      : 512 * 1024;
-
+    const maxBytes = Number.isInteger(config.log.maxBytes) ? config.log.maxBytes : 512 * 1024;
     const record = {
       ts: new Date().toISOString(),
       plugin: "vibe-context-dedup",
       ...sanitizeStats(stats ?? {}),
     };
     if (configError) record.configError = sanitizeError(configError);
-    // Serialize once: the same string is measured for rotation and appended.
     const line = `${JSON.stringify(record)}\n`;
     const lineBytes = Buffer.byteLength(line, "utf8");
-
     await ensureDirectory(path.dirname(file));
-    if (!(await rotateIfNeeded(file, maxBytes, lineBytes))) return;
-
-    await appendFile(file, line, {
-      encoding: "utf8",
-      mode: 0o600,
-    });
+    await rotateIfNeeded(file, maxBytes, lineBytes);
+    await appendFile(file, line, { encoding: "utf8", mode: 0o600 });
     fileSizes.set(file, (fileSizes.get(file) ?? 0) + lineBytes);
   } catch {
     // Fail-open for observability: a broken log path must not affect chat.
   }
+}
+
+let appendChain = Promise.resolve();
+
+/** Append one aggregate record; serialized per process and never throws. */
+export function appendStats(input, stats) {
+  const task = appendChain.then(() => appendStatsInner(input, stats));
+  appendChain = task.catch(() => undefined);
+  return task;
 }

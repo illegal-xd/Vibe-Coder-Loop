@@ -1,34 +1,10 @@
 /**
- * Async, append-only log for prompt-injection events emitted by the OpenCode
- * adapter (`vibe-bridge`).
- *
- * Why a separate archive: token usage answers "how many tokens were spent";
- * this log answers "what text did the adapter inject into the prompt, when,
- * and into which conversation". Mixing both would force every usage reader to
- * understand prompt bodies, so the two archives stay independent.
- *
- * Storage layout (one JSON object per line, UTC day from the record itself):
- *   ~/.config/opencode/prompt-injection/prompt-injection-YYYY-MM-DD.jsonl
- *
- * Guarantees:
- * - `record()` is synchronous and never throws. It performs only cheap shape
- *   checks, appends a compact entry to a bounded queue, and schedules a flush
- *   with `setImmediate`; a chat hook never awaits disk I/O and never pays for
- *   JSON serialization or code-point/byte counting on the hot path. Those run
- *   in the background flush.
- * - Flushes are serialized in-process; records are grouped by UTC day and a
- *   failure on one day retries only that day (successful days are never
- *   appended twice). Failed flushes retry with exponential backoff.
- * - The queue is bounded. Overflow drops the oldest pending record and reports
- *   the count in the next batch as a `prompt_injection_log_dropped` record.
- * - Existing files are appended to, never truncated or rewritten.
- * - Directory `0700`, files `0600`; writes never fail a model request.
- * - `VIBE_PROMPT_INJECTION_HOME` relocates the archive (tests / custom homes);
- *   `VIBE_PROMPT_INJECTION_LOG_DISABLED` disables writes.
- *
- * Concurrency scope: one writer per plugin load serializes appends in-process.
- * Cross-process appends rely on POSIX `O_APPEND` atomicity for a single small
- * write on local filesystems.
+ * Async append-only prompt-injection archive (independent from token usage).
+ * Storage: ~/.config/opencode/prompt-injection/prompt-injection-YYYY-MM-DD.jsonl
+ * with the day taken from the record's zoned timestamp. `record()` is
+ * synchronous, bounded and non-throwing; expensive work and disk I/O happen in
+ * serialized background flushes with per-day retry and exponential backoff.
+ * Files are append-only: directory 0700, files 0600, never truncated.
  */
 
 import { createReadStream } from "node:fs";
@@ -51,13 +27,11 @@ export const CATEGORY_MCP = "mcp";
 export const CATEGORY_SKILL = "skill";
 export const CATEGORY_CONTEXT = "context";
 export const DROPPED_EVENT = "prompt_injection_log_dropped";
-/** Per-record content cap, measured in Unicode code points (≈64K chars). */
 export const DEFAULT_MAX_CONTENT_CHARS = 64 * 1024;
 export const DEFAULT_MAX_QUEUE = 1000;
 
 const JSONL_EXTENSION = ".jsonl";
 const DATE_KEY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
-/** UTC designator or numeric offset; a zone-less timestamp is ambiguous. */
 const ZONE_SUFFIX_PATTERN = /(?:[zZ]|[+-]\d{2}:?\d{2})$/;
 const MAX_INVALID_DIAGNOSTICS = 200;
 
@@ -71,22 +45,17 @@ function envFlag(env, name) {
 function expandHome(value) {
   if (typeof value !== "string") return value;
   if (value === "~") return os.homedir();
-  if (value.startsWith("~/") || value.startsWith("~\\")) {
-    return path.join(os.homedir(), value.slice(2));
-  }
-  return value;
+  return value.startsWith("~/") || value.startsWith("~\\")
+    ? path.join(os.homedir(), value.slice(2))
+    : value;
 }
 
-/** Default archive directory, shared by every project on this machine. */
 export function resolveInjectionHome(env = process.env) {
   const configured = env?.VIBE_PROMPT_INJECTION_HOME;
-  if (typeof configured === "string" && configured.trim().length > 0) {
-    return path.resolve(expandHome(configured.trim()));
-  }
+  if (typeof configured === "string" && configured.trim().length > 0) return path.resolve(expandHome(configured.trim()));
   return path.join(os.homedir(), ".config", "opencode", "prompt-injection");
 }
 
-/** Base path; daily files derive from it (`prompt-injection.jsonl` → `-YYYY-MM-DD`). */
 export function resolveInjectionLogPath(env = process.env) {
   return path.join(resolveInjectionHome(env), "prompt-injection.jsonl");
 }
@@ -99,23 +68,9 @@ function dateKeyToBase(basePath, dateKey) {
   return path.join(path.dirname(basePath), `${stem}-${dateKey}${JSONL_EXTENSION}`);
 }
 
-/** Daily file path for one validated `YYYY-MM-DD` key. */
 export function resolveInjectionLogFile(dateKey, env = process.env) {
-  if (!isValidDateKey(dateKey)) {
-    throw new TypeError("dateKey must be a valid YYYY-MM-DD date");
-  }
+  if (!isValidDateKey(dateKey)) throw new TypeError("dateKey must be a valid YYYY-MM-DD date");
   return dateKeyToBase(resolveInjectionLogPath(env), dateKey);
-}
-
-/** UTC calendar day of an ISO 8601 timestamp, or null when unusable. */
-export function injectionLogDateKey(timestamp) {
-  if (typeof timestamp !== "string") return null;
-  const text = timestamp.trim();
-  if (text.length === 0) return null;
-  if (!DATE_KEY_PATTERN.test(text) && !ZONE_SUFFIX_PATTERN.test(text)) return null;
-  const at = Date.parse(text);
-  if (!Number.isFinite(at)) return null;
-  return new Date(at).toISOString().slice(0, 10);
 }
 
 function isValidDateKey(value) {
@@ -124,14 +79,22 @@ function isValidDateKey(value) {
   return Number.isFinite(at) && new Date(at).toISOString().slice(0, 10) === value;
 }
 
+/** UTC calendar day of a zoned ISO timestamp, or null when unusable. */
+export function injectionLogDateKey(timestamp) {
+  if (typeof timestamp !== "string") return null;
+  const text = timestamp.trim();
+  if (text.length === 0) return null;
+  if (!DATE_KEY_PATTERN.test(text) && !ZONE_SUFFIX_PATTERN.test(text)) return null;
+  const at = Date.parse(text);
+  return Number.isFinite(at) ? new Date(at).toISOString().slice(0, 10) : null;
+}
+
 function normalizeTimestamp(value) {
   if (value instanceof Date) {
     if (!Number.isFinite(value.getTime())) throw new TypeError("invalid timestamp");
     return value.toISOString();
   }
-  if (typeof value !== "string" || !ZONE_SUFFIX_PATTERN.test(value.trim())) {
-    throw new TypeError("timestamp must carry an explicit Z or numeric offset");
-  }
+  if (typeof value !== "string" || !ZONE_SUFFIX_PATTERN.test(value.trim())) throw new TypeError("timestamp must carry an explicit Z or numeric offset");
   const at = Date.parse(value.trim());
   if (!Number.isFinite(at)) throw new TypeError("invalid timestamp");
   return new Date(at).toISOString();
@@ -143,12 +106,7 @@ export function countCodePoints(text) {
   return count;
 }
 
-/**
- * Truncate by Unicode code points (not UTF-16 code units), without splitting a
- * surrogate pair. `knownCount` lets callers reuse the full count they already
- * computed. The full length is kept on the record so the viewer can say
- * "1,234 / 2,000 chars shown".
- */
+/** Truncate by Unicode code points without splitting a surrogate pair. */
 function truncateContent(text, maxCodePoints, knownCount) {
   const fullCount = Number.isInteger(knownCount) ? knownCount : countCodePoints(text);
   if (fullCount <= maxCodePoints) return { content: text, truncated: false };
@@ -169,14 +127,10 @@ function normalizeModel(model) {
   const id = model.id ?? model.modelID ?? model.model_id ?? model.model;
   const providerId = typeof provider === "string" && provider.length > 0 ? provider : null;
   const modelId = typeof id === "string" && id.length > 0 ? id : null;
-  if (!providerId && !modelId) return null;
-  return { provider_id: providerId, model_id: modelId };
+  return providerId || modelId ? { provider_id: providerId, model_id: modelId } : null;
 }
 
-/**
- * Pure record builder (exported for tests and future injection sites).
- * Throws on malformed input; the logger catches and reports, never the hook.
- */
+/** Pure record builder; throws on malformed input (logger catches and reports). */
 export function buildInjectionRecord(input = {}) {
   const {
     sessionID = null,
@@ -195,34 +149,23 @@ export function buildInjectionRecord(input = {}) {
     category = CATEGORY_INJECTION,
     maxContentChars = DEFAULT_MAX_CONTENT_CHARS,
   } = input;
-
-  if (typeof hook !== "string" || hook.trim() === "") {
-    throw new TypeError("hook is required");
+  for (const [name, value] of [
+    ["hook", hook],
+    ["kind", kind],
+    ["target", target],
+    ["event", event],
+    ["category", category],
+  ]) {
+    if (typeof value !== "string" || value.trim() === "") throw new TypeError(`${name} is required`);
   }
-  if (typeof kind !== "string" || kind.trim() === "") {
-    throw new TypeError("kind is required");
-  }
-  if (typeof target !== "string" || target.trim() === "") {
-    throw new TypeError("target is required");
-  }
-  if (typeof content !== "string" || content.length === 0) {
-    throw new TypeError("content is required");
-  }
-  if (typeof event !== "string" || event.trim() === "") {
-    throw new TypeError("event is required");
-  }
-  if (typeof category !== "string" || category.trim() === "") {
-    throw new TypeError("category is required");
-  }
-
+  if (typeof content !== "string" || content.length === 0) throw new TypeError("content is required");
   const normalizedAt = normalizeTimestamp(timestamp);
   const fullChars = countCodePoints(content);
-  const limit = Number.isInteger(maxContentChars) && maxContentChars > 0
-    ? maxContentChars
-    : DEFAULT_MAX_CONTENT_CHARS;
+  const limit =
+    Number.isInteger(maxContentChars) && maxContentChars > 0
+      ? maxContentChars
+      : DEFAULT_MAX_CONTENT_CHARS;
   const clipped = truncateContent(content, limit, fullChars);
-  const clippedChars = clipped.truncated ? limit : fullChars;
-
   return {
     schema_version: INJECTION_SCHEMA_VERSION,
     event: event.trim(),
@@ -238,7 +181,7 @@ export function buildInjectionRecord(input = {}) {
     project: typeof project === "string" ? project : "",
     model: normalizeModel(model),
     content: clipped.content,
-    content_chars: clippedChars,
+    content_chars: clipped.truncated ? limit : fullChars,
     content_bytes: Buffer.byteLength(clipped.content, "utf8"),
     content_truncated: clipped.truncated,
     original_content_chars: fullChars,
@@ -246,7 +189,6 @@ export function buildInjectionRecord(input = {}) {
   };
 }
 
-/** Build a user-message record (category `user_input`, not an injection). */
 export function buildUserInputRecord(input = {}) {
   return buildInjectionRecord({
     ...input,
@@ -259,10 +201,7 @@ export function buildUserInputRecord(input = {}) {
   });
 }
 
-/**
- * Create one logger per plugin load. `record()` is the only hot-path call and
- * it never awaits. `flush()` is exposed for tests and explicit shutdown.
- */
+/** One logger per plugin load. `record()` is the only hot-path call and never awaits. */
 export function createInjectionLogger(options = {}) {
   const {
     env = process.env,
@@ -272,12 +211,10 @@ export function createInjectionLogger(options = {}) {
     maxContentChars = DEFAULT_MAX_CONTENT_CHARS,
     retryBaseMs = 1000,
   } = options;
-
   const enabled = !envFlag(env, "VIBE_PROMPT_INJECTION_LOG_DISABLED");
   const basePath = resolveInjectionLogPath(env);
   const queueLimit = Number.isInteger(maxQueue) && maxQueue > 0 ? maxQueue : DEFAULT_MAX_QUEUE;
   const retryBase = Number.isFinite(retryBaseMs) && retryBaseMs > 0 ? retryBaseMs : 1000;
-
   let queue = [];
   let queueHead = 0;
   let dropped = 0;
@@ -289,16 +226,8 @@ export function createInjectionLogger(options = {}) {
   let retryAttempt = 0;
   let retryTimer = null;
   let directoryReady = false;
-
-  function pendingCount() {
-    return queue.length - queueHead;
-  }
-
-  /**
-   * O(1) append. When the bound is reached, advance the head instead of
-   * shifting the array, so a stalled flush cannot turn every injection into an
-   * O(n) operation. Compact lazily to keep the backing array finite.
-   */
+  const pendingCount = () => queue.length - queueHead;
+  // O(1) append: advance head instead of shift; compact lazily.
   function enqueue(item) {
     if (pendingCount() >= queueLimit) {
       queueHead += 1;
@@ -310,7 +239,6 @@ export function createInjectionLogger(options = {}) {
     }
     queue.push(item);
   }
-
   function drainQueue() {
     if (queueHead === 0) {
       const batch = queue;
@@ -322,7 +250,6 @@ export function createInjectionLogger(options = {}) {
     queueHead = 0;
     return batch;
   }
-
   function report(error) {
     if (typeof onFailure !== "function") return;
     try {
@@ -331,7 +258,6 @@ export function createInjectionLogger(options = {}) {
       // A diagnostic callback must never break the hook that called it.
     }
   }
-
   function noteFailure(error) {
     failed += 1;
     lastError =
@@ -340,8 +266,6 @@ export function createInjectionLogger(options = {}) {
         : "unknown_error";
     report(error);
   }
-
-  /** Copy only the fields the record needs; never retain the caller object. */
   function queueEntry(entry, timestamp, seq) {
     return {
       sessionID: entry.sessionID,
@@ -360,18 +284,12 @@ export function createInjectionLogger(options = {}) {
       sequence: seq,
     };
   }
-
   async function ensureDirectory(dir) {
     if (directoryReady) return;
     await mkdir(dir, { recursive: true, mode: 0o700 });
     directoryReady = true;
   }
-
-  /**
-   * Write built records grouped by UTC day. A failure on one day must not
-   * requeue records that already landed in another day: return only the
-   * failed items so the caller can retry exactly those.
-   */
+  /** Group records by UTC day; return only failed items so successful days never double-append. */
   async function writeRecords(records) {
     const byDate = new Map();
     for (const item of records) {
@@ -385,11 +303,10 @@ export function createInjectionLogger(options = {}) {
     let lastError = null;
     for (const [dateKey, items] of byDate) {
       try {
-        await appendFile(
-          dateKeyToBase(basePath, dateKey),
-          items.map((item) => item.line).join(""),
-          { encoding: "utf8", mode: 0o600 }
-        );
+        await appendFile(dateKeyToBase(basePath, dateKey), items.map((item) => item.line).join(""), {
+          encoding: "utf8",
+          mode: 0o600,
+        });
       } catch (error) {
         lastError = error;
         failed.push(...items);
@@ -397,19 +314,16 @@ export function createInjectionLogger(options = {}) {
     }
     return { failed, error: lastError };
   }
-
   async function flushOnce() {
     const batch = drainQueue();
     const droppedCount = dropped;
     dropped = 0;
-
     const records = [];
     if (droppedCount > 0) {
       let diagnosticTimestamp;
       try {
         diagnosticTimestamp = now().toISOString();
       } catch {
-        // A custom clock must not be able to drop the whole batch.
         diagnosticTimestamp = new Date().toISOString();
       }
       const diagnostic = {
@@ -428,10 +342,7 @@ export function createInjectionLogger(options = {}) {
         });
       }
     }
-
-    // Heavy work (validation, code-point counting, truncation, JSON
-    // serialization) happens here, off the chat hook. Invalid entries are
-    // reported and discarded; they must not block valid records.
+    // Heavy work (validation, counting, truncation, serialization) runs here.
     for (const item of batch) {
       let built;
       try {
@@ -456,29 +367,21 @@ export function createInjectionLogger(options = {}) {
         noteFailure(error);
       }
     }
-
     if (records.length === 0) {
       retryAttempt = 0;
       return;
     }
-
     let result;
     try {
       result = await writeRecords(records);
     } catch (error) {
-      // Directory creation or an unexpected writer failure: every record failed.
       result = { failed: records, error };
     }
-
     if (result.failed.length > 0) {
       const requeue = [];
       for (const item of result.failed) {
-        if (item.isDropDiagnostic) {
-          // The diagnostic line will be regenerated with the restored count.
-          dropped += item.droppedCount;
-        } else if (item.source) {
-          requeue.push(item.source);
-        }
+        if (item.isDropDiagnostic) dropped += item.droppedCount;
+        else if (item.source) requeue.push(item.source);
       }
       const pending = requeue.concat(queue.slice(queueHead));
       queue = pending;
@@ -491,8 +394,6 @@ export function createInjectionLogger(options = {}) {
     }
     retryAttempt = 0;
   }
-
-  /** Exponential backoff: a broken archive must not spin or disappear. */
   function scheduleRetry() {
     if (retryTimer) return;
     if (pendingCount() === 0 && dropped === 0) return;
@@ -504,14 +405,11 @@ export function createInjectionLogger(options = {}) {
     }, delay);
     if (typeof retryTimer.unref === "function") retryTimer.unref();
   }
-
   function flush() {
     if (flushPromise) return flushPromise;
     flushPromise = (async () => {
       try {
-        while (pendingCount() > 0 || dropped > 0) {
-          await flushOnce();
-        }
+        while (pendingCount() > 0 || dropped > 0) await flushOnce();
         retryAttempt = 0;
         if (retryTimer) {
           clearTimeout(retryTimer);
@@ -526,7 +424,6 @@ export function createInjectionLogger(options = {}) {
     })();
     return flushPromise;
   }
-
   function schedule() {
     if (scheduled) return;
     scheduled = true;
@@ -537,14 +434,7 @@ export function createInjectionLogger(options = {}) {
     if (typeof setImmediate === "function") setImmediate(run);
     else setTimeout(run, 0);
   }
-
-  /**
-   * Enqueue one injection record. Synchronous and non-throwing by contract.
-   *
-   * Hot path: cheap shape checks + a bounded queue push + one `setImmediate`.
-   * No JSON.stringify, no code-point/byte counting, no disk I/O. Those happen
-   * in `flushOnce`, where a failure can only affect the archive.
-   */
+  /** Enqueue one record synchronously; never throws. */
   function record(input = {}) {
     if (!enabled) return false;
     const entry = input && typeof input === "object" ? input : {};
@@ -561,42 +451,29 @@ export function createInjectionLogger(options = {}) {
       noteFailure(new TypeError("incomplete injection record"));
       return false;
     }
-
     const timestamp = entry.timestamp ?? now();
     if (typeof timestamp === "string" && !ZONE_SUFFIX_PATTERN.test(timestamp.trim())) {
       noteFailure(new TypeError("timestamp must carry an explicit Z or numeric offset"));
       return false;
     }
-
-    const nextSequence = sequence + 1;
-    sequence = nextSequence;
-    enqueue(queueEntry(entry, timestamp, nextSequence));
+    sequence += 1;
+    enqueue(queueEntry(entry, timestamp, sequence));
     schedule();
     return true;
   }
-
   return {
     enabled,
     basePath,
     record,
     flush,
-    stats() {
-      return {
-        pending: pendingCount(),
-        dropped,
-        sequence,
-        failed,
-        lastError,
-      };
-    },
+    stats: () => ({ pending: pendingCount(), dropped, sequence, failed, lastError }),
   };
 }
 
 // ------------------------------------------------------------------ reading
 
 function dateKeyFromFileName(name, stem) {
-  const pattern = new RegExp(`^${stem}-(\\d{4}-\\d{2}-\\d{2})\\.jsonl$`);
-  const match = pattern.exec(name);
+  const match = new RegExp(`^${stem}-(\\d{4}-\\d{2}-\\d{2})\\.jsonl$`).exec(name);
   return match ? match[1] : null;
 }
 
@@ -618,7 +495,10 @@ async function listDailyFiles(basePath, from, to) {
     dates.push(dateKey);
   }
   dates.sort();
-  return dates.map((dateKey) => ({ date: dateKey, file: path.join(dir, `${stem}-${dateKey}.jsonl`) }));
+  return dates.map((dateKey) => ({
+    date: dateKey,
+    file: path.join(dir, `${stem}-${dateKey}.jsonl`),
+  }));
 }
 
 function readLines(file, onLine) {
@@ -642,10 +522,7 @@ function readLines(file, onLine) {
   });
 }
 
-/**
- * Read records for a UTC date window. Invalid lines are reported, never
- * silently accepted. Returns records sorted by event time then sequence.
- */
+/** Read records for a UTC date window; invalid lines are reported, never accepted. */
 export async function readInjectionLog(options = {}) {
   const {
     env = process.env,
@@ -656,7 +533,6 @@ export async function readInjectionLog(options = {}) {
     events = null,
     limit = null,
   } = options;
-
   for (const [label, value] of [
     ["from", from],
     ["to", to],
@@ -676,7 +552,6 @@ export async function readInjectionLog(options = {}) {
       home: resolveInjectionHome(env),
     };
   }
-
   const allowedEvents =
     Array.isArray(events) && events.length > 0
       ? new Set(events.filter((item) => typeof item === "string" && item.length > 0))
@@ -689,15 +564,10 @@ export async function readInjectionLog(options = {}) {
   let invalidTruncated = false;
   let totalInjections = 0;
   let totalUserInputs = 0;
-
   const pushInvalid = (file, line, reason) => {
-    if (invalid.length < MAX_INVALID_DIAGNOSTICS) {
-      invalid.push({ file, line, reason });
-    } else {
-      invalidTruncated = true;
-    }
+    if (invalid.length < MAX_INVALID_DIAGNOSTICS) invalid.push({ file, line, reason });
+    else invalidTruncated = true;
   };
-
   for (const entry of dailyFiles) {
     const read = await readLines(entry.file, (line, lineNumber) => {
       const text = line.trim();
@@ -737,17 +607,15 @@ export async function readInjectionLog(options = {}) {
     if (read) files.push(entry.file);
     else pushInvalid(entry.file, 0, "unreadable_file");
   }
-
   records.sort((left, right) => {
     const delta = Date.parse(left.timestamp) - Date.parse(right.timestamp);
-    if (delta !== 0) return delta;
-    return (left.sequence ?? 0) - (right.sequence ?? 0);
+    return delta !== 0 ? delta : (left.sequence ?? 0) - (right.sequence ?? 0);
   });
   const total = records.length;
-  const sliced = Number.isInteger(limit) && limit > 0 && records.length > limit
-    ? records.slice(-limit)
-    : records;
-
+  const sliced =
+    Number.isInteger(limit) && limit > 0 && records.length > limit
+      ? records.slice(-limit)
+      : records;
   return {
     records: sliced,
     files,
@@ -760,7 +628,6 @@ export async function readInjectionLog(options = {}) {
   };
 }
 
-/** Exported for tests that need to assert a file exists without a full read. */
 export async function injectionLogExists(dateKey, env = process.env) {
   try {
     await access(resolveInjectionLogFile(dateKey, env));

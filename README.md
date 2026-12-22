@@ -153,7 +153,7 @@ python3 scripts/memory/skill_draft.py generate --dry-run --json
 六条策略都只修改本次请求副本或工具 hook 的输出，不删除消息或工具调用；结构异常、输出/范围不一致、状态变更、跨用户轮次、callID 引用时保留原文。原始会话对象与磁盘文件不被修改。
 
 ```bash
-# Dedup + Error Purge + Supersede Writes + Slim Edit / 回退 / 幂等 / 类型契约（367 项）
+# Dedup + Error Purge + Supersede Writes + Slim Edit / 回退 / 幂等 / 类型契约（369 项）
 bash scripts/tests/test-context-dedup.sh
 ```
 
