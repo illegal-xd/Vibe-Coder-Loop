@@ -5,9 +5,11 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import {
   buildMemoryPayload,
@@ -16,6 +18,38 @@ import {
 } from "../../tools/viewer/server.mjs";
 
 const NOW = new Date("2026-11-23T12:00:00.000Z");
+const SERVER = fileURLToPath(new URL("../../tools/viewer/server.mjs", import.meta.url));
+
+function startNodeViewer(args) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [SERVER, ...args], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      child.kill("SIGTERM");
+      reject(new Error(`node viewer did not start:\n${stdout}${stderr}`));
+    }, 10000);
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+      const match = stdout.match(/Viewer\s+→ (http:\/\/\S+)/);
+      if (match) {
+        clearTimeout(timer);
+        resolve({ child, url: match[1].replace(/\/$/, ""), readStderr: () => stderr });
+      }
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`node viewer exited with ${code}:\n${stdout}${stderr}`));
+    });
+  });
+}
 
 function row(overrides = {}) {
   return {
@@ -166,6 +200,54 @@ test("a missing database degrades to an empty payload", async () => {
     assert.equal(payload.error, "database_missing");
     assert.deepEqual(payload.entries, []);
     assert.equal(payload.total, 0);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Node runtime loads node:sqlite without leaking its ExperimentalWarning", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "viewer-node-warning-"));
+  const dbPath = path.join(dir, "db.sqlite");
+  try {
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(dbPath);
+    db.exec(
+      "create table memory (key text primary key, value text, tags text, metadata text, " +
+        "created_at integer, updated_at integer, ttl_expires_at integer)"
+    );
+    db.prepare("insert into memory values (?,?,?,?,?,?,?)").run(
+      "rule:gamma",
+      JSON.stringify("node 记忆"),
+      ",rule,",
+      JSON.stringify({ status: "active" }),
+      1,
+      2,
+      null
+    );
+    db.close();
+
+    const { child, url, readStderr } = await startNodeViewer([
+      "--port", "0",
+      "--injection-dir", dir,
+      "--usage-dir", dir,
+      "--memory-db", dbPath,
+    ]);
+    let body;
+    try {
+      const response = await fetch(`${url}/api/memory`);
+      assert.equal(response.status, 200);
+      body = await response.json();
+    } finally {
+      child.kill("SIGTERM");
+      await new Promise((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) return resolve();
+        child.once("close", resolve);
+      });
+    }
+    assert.equal(body.available, true);
+    assert.equal(body.total, 1);
+    assert.equal(body.entries[0].key, "rule:gamma");
+    assert.doesNotMatch(readStderr(), /ExperimentalWarning|SQLite is an experimental feature/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

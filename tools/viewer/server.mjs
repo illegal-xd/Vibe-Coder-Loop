@@ -757,6 +757,29 @@ const MEMORY_QUERY =
 // the branch it never executes.
 const BUN_SQLITE = ["bun", "sqlite"].join(":");
 const NODE_SQLITE = ["node", "sqlite"].join(":");
+const SQLITE_EXPERIMENTAL_WARNING = "SQLite is an experimental feature";
+
+let nodeSqlitePromise = null;
+
+/**
+ * Node prints an ExperimentalWarning the first time `node:sqlite` is imported.
+ * That notice is noise here because the memory view already has a read-only
+ * fallback when the driver is missing; filter only that message during the
+ * one-time import. Caching the promise keeps concurrent memory requests from
+ * interleaving the temporary hook.
+ */
+function loadNodeSqlite() {
+  if (nodeSqlitePromise) return nodeSqlitePromise;
+  const emitWarning = process.emitWarning;
+  process.emitWarning = function (warning, ...args) {
+    if (String(warning).includes(SQLITE_EXPERIMENTAL_WARNING)) return;
+    return emitWarning.call(process, warning, ...args);
+  };
+  nodeSqlitePromise = import(NODE_SQLITE).finally(() => {
+    process.emitWarning = emitWarning;
+  });
+  return nodeSqlitePromise;
+}
 
 /**
  * Read the memory table with the runtime's native SQLite driver. Both open the
@@ -772,7 +795,7 @@ async function readMemoryRows(dbPath) {
       db.close();
     }
   }
-  const { DatabaseSync } = await import(NODE_SQLITE);
+  const { DatabaseSync } = await loadNodeSqlite();
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
     return db.prepare(MEMORY_QUERY).all();
