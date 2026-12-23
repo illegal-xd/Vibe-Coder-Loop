@@ -13,7 +13,7 @@ import { spawn } from "node:child_process";
 import path from "node:path";
 import os from "node:os";
 import { createHash } from "node:crypto";
-import { statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import { tool } from "@opencode-ai/plugin";
@@ -91,19 +91,26 @@ function fsStatSync(p) {
 }
 
 /** Resolve spawn cwd (directory containing runtime/); "" when not found. */
-function resolveRuntimeDir() {
-  const candidates = [
-    process.env.VIBE_KERNEL_HOME,
-    path.resolve(PLUGIN_DIR, "..", ".."),
-  ];
+function addSkillRepoCandidate(list, skillDir) {
   try {
-    candidates.push(path.resolve(os.homedir(), ".agents", "skills", "vibe-coder-loop", "..", ".."));
+    list.push(path.resolve(realpathSync(skillDir), "..", ".."));
   } catch {
-    // ignore
+    // ignore missing/unresolvable candidate
   }
+}
+
+function resolveRuntimeDir() {
+  const candidates = [process.env.VIBE_KERNEL_HOME];
+  try {
+    candidates.push(realpathSync(path.resolve(PLUGIN_DIR, "..", "..")));
+  } catch {
+    // ignore missing repo candidate
+  }
+  addSkillRepoCandidate(candidates, path.join(os.homedir(), ".agents", "skills", "vibe-coder-loop"));
+  addSkillRepoCandidate(candidates, path.join(os.homedir(), ".config", "opencode", "skills", "vibe-coder-loop"));
   return (
-    candidates.find(
-      (dir) => dir && fsStatSync(path.join(dir, "runtime"))?.isDirectory(),
+    [...new Set(candidates.filter(Boolean))].find(
+      (dir) => fsStatSync(path.join(dir, "runtime"))?.isDirectory(),
     ) || ""
   );
 }

@@ -88,7 +88,7 @@ value: {
 - Test 失败 → 保存 `lesson:{主题}`（见 `rules/test.md` 串行门控 + 本文件「Test→Lesson 学习闭环」）
 - Reflection 触发 → 保存 `reflection:{摘要}`（见 `learning/reflection.md`）
 
-**保存前强制 CodeGraph 校验**：对于涉及代码符号的记忆（如"函数 X 在文件 Y 中"），调用 `codegraph_search` 确认当前事实后再写入，避免保存过时信息。
+**保存前强制 CodeGraph 校验**：对于涉及代码符号的记忆（如"函数 X 在文件 Y 中"），调用 `codegraph explore`（MCP 工具 `codegraph_codegraph_explore`）确认当前事实后再写入，避免保存过时信息。
 
 **出口回执**（统一格式，可观测性要求而非确认请求）：S12 → `🧠 已沉淀：<key 列表>`；Quick Loop 出口 → 同上；无写入 → `本轮无沉淀`。
 

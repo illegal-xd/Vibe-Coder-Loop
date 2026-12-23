@@ -38,7 +38,7 @@ status: active
 | 技能/文档维护 | 修改 vibe-coder-loop skill 文件、Vibe Coder Kernel、本仓库文档 | `rule:skill-iteration-manifest` + `lesson:skill-edit-date-residue` | `memory_get` 精确 key（已知） |
 | 记忆/回写/指标 | 任务涉及 access_count、仪表盘、Metrics、记忆协议 | `pattern:memory-writeback-integrity` + `reference:memory-access-tracking` + `lesson:memory-metadata-overwrite` | `memory_get` 精确 key |
 | 编码/调试 | 功能开发、bug 修复、注释/样式整改（vue/antd/通用） | **`memory_get` `project:verify:<repo>`（首项；key = 仓库根目录 basename，见 `engine/transition.md` S2；缺失 → `memory_list(prefix="project:verify:")` 兜底，仍无 → 输出 `[无验证命令]` 并在 S9 建画像）** + `memory_list(prefix="rule:")` 项目/任务级规则（样式变量 / 注释 / i18n / 弹窗等约定，命中域才 get） + `memory_search "lesson:{技术栈}"` + `memory_search "reflection:{领域}"` + 项目网络入口 | `memory_get` + `memory_list` + `memory_search`（≤2 次，取前 5） |
-| 架构/重构 | 模块拆分、接口变更 | `codegraph_impact` + 项目网络 p_high + `memory_list(prefix="pattern:")` | codegraph + memory 组合 |
+| 架构/重构 | 模块拆分、接口变更 | `codegraph impact` + 项目网络 p_high + `memory_list(prefix="pattern:")` | codegraph + memory 组合 |
 | 跨项目任务 | 涉及 ≥2 项目共享文件 | `memory_list(tag="stale")` + `memory_list(prefix="principle:")` + 跨项目关联 | 先 stale 验证再加载 |
 | 调研/审查 | E 类只读任务 | 项目网络 + 相关 lesson/reflection | `memory_search` 关键词 |
 
@@ -62,14 +62,14 @@ status: active
 满足任一即调用：
 
 - 询问函数/类/接口的定义、调用者、被调用者
-- 询问改动某段代码的影响范围（自动调用 `codegraph_impact`）
+- 询问改动某段代码的影响范围（自动调用 `codegraph impact`）
 - 要求解释某个模块的工作原理
 - 用户提及具体符号名（如 `createOrder`）
-- Code 阶段需要修改现有代码时（须先调用 `codegraph_search` 找到定义，再调用 `codegraph_callers` 评估影响）
+- Code 阶段需要修改现有代码时（须先调用 `codegraph explore`（MCP `codegraph_codegraph_explore`）找到定义，再调用 `codegraph callers` 评估影响）
 
-### CodeGraph 新鲜度检查（codegraph_context 调用前执行）
+### CodeGraph 新鲜度检查（`codegraph explore`/`codegraph context` 调用前执行）
 
-1. `codegraph_status` → 获取索引文件数 + 节点/边统计
+1. `codegraph status` → 获取索引文件数 + 节点/边统计
 2. 若索引文件数 < 项目实际文件数 80% → 标注 `[CodeGraph 索引不完整]`
 3. 若索引时间 > 7 天 或 本轮有 >5 文件 commit → 标注 `[CodeGraph 索引可能过期]`
 4. 降级策略：不阻塞循环，标注后降级为 memory_search + Read 替代
@@ -107,5 +107,5 @@ status: active
 ## 性能优化
 
 - 单次对话内，CodeGraph 和记忆查询结果在内存中缓存复用，不重复调用工具
-- `codegraph_explore` 仅在需全面扫描模块结构时调用（如初次探索项目）
+- `codegraph_codegraph_explore`（或 CLI `codegraph explore`）仅在需全面扫描模块结构时调用（如初次探索项目）
 - 检索时优先使用关键词精准匹配，避免全量扫描

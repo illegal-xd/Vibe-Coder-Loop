@@ -13,7 +13,7 @@
 
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile, rm, readFile } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, rm, readFile, symlink } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -636,6 +636,33 @@ test("vc_state satisfies the host tool contract (string output, not a bare recor
   // The raw record stays available for machine consumers.
   assert.equal(res.metadata.phase, "S0");
   assert.match(res.title, /vibe S0/);
+});
+
+test("runtime resolves through installed skill symlink without VIBE_KERNEL_HOME", async () => {
+  const fakeHome = await mkdtemp(path.join(os.tmpdir(), "vb-home-"));
+  await mkdir(path.join(fakeHome, ".agents", "skills"), { recursive: true });
+  await symlink(
+    path.resolve("skills/vibe-coder-loop"),
+    path.join(fakeHome, ".agents", "skills", "vibe-coder-loop"),
+    "dir"
+  );
+  const prevHome = process.env.HOME;
+  const prevKernel = process.env.VIBE_KERNEL_HOME;
+  process.env.HOME = fakeHome;
+  delete process.env.VIBE_KERNEL_HOME;
+  try {
+    const mod2 = await import(pluginUrl + "?symlink-runtime=1");
+    const p = await mod2.default({ directory: tmp, worktree: tmp });
+    const rec = parseToolResult(await p.tool.vc_state.execute({}, {}));
+    assert.notEqual(rec.code, "BRIDGE_CLI_UNAVAILABLE", "runtime must resolve via installed symlink");
+    assert.equal(typeof rec.phase, "string");
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevKernel === undefined) delete process.env.VIBE_KERNEL_HOME;
+    else process.env.VIBE_KERNEL_HOME = prevKernel;
+    await rm(fakeHome, { recursive: true, force: true });
+  }
 });
 
 test("vc_state degrades to a structured error when the CLI is unavailable", async () => {

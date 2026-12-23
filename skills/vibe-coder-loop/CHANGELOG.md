@@ -4,6 +4,20 @@
 > 规则：技能文件正文禁止日期/版本备注；变更记录一律追加到本文件（格式 `## vX.Y — 标题`）。
 > 版本策略（用户指令）：**未提交 git 期间版本号保持不变**——同版本内可含多个批次，改动多少次都不迭代；提交后才递增下一版本。
 
+> **同版本追加（2026-12-23 环境体检定向修复：工具名/slim 规则/记忆授权口径）**
+>
+> 触发：环境体检报告 P1-6 / P2-5 / P3-2 用户确认项（仅改这三项，其余 P0/P1 保留待确认）。
+>
+> | # | 项 | 处置 | 落点 |
+> |---|---|---|---|
+> | 1 | P1-6 失效工具名 | `task-async` → `task` 并行（同一消息多次调用）；`codegraph_search/callers/context/impact/status` → 实际 MCP `codegraph_codegraph_explore` 与 CLI `codegraph explore/callers/impact/status`；同步 type-C 记忆条目（`skill:rules/design:verify-first`、`skill:rules/code:prechecks`、`skill:rules/test:degradation`、`skill:learning/memory:query-router`） | `rules/orchestration.md` + `learning/memory/retrieval.md` + `learning/memory/lifecycle.md` + 4 条 `skill:*` |
+> | 2 | P1-6 运行时路径 | `vibe-bridge` runtime 解析支持安装软链 realpath（`~/.agents/skills/vibe-coder-loop` 与 `~/.config/opencode/skills/vibe-coder-loop`）；`SKILL.md` 注明 `runtime.core` 命令 cwd = 仓库根 / `VIBE_KERNEL_HOME` | `.opencode/plugins/vibe-bridge.js` + `SKILL.md` |
+> | 3 | P2-5 规则重复/模板瘦身 | `rules/orchestration.md`：四件套/验收清单改指针、失败回退表并为 2 条（复用 `engine/transition.md`）；`rules/code.md`：资产/更换规则改指 `policy/safety.md` §3/§4 + `lifecycle.md` | `rules/orchestration.md`、`rules/code.md`（规则合计 3966→3957 行） |
+> | 4 | P3-2 记忆授权口径 | `delx-memory-protocol/protocol.md` 对齐 `vibe-coder-loop/learning/memory/lifecycle.md` 与 `preference:user:memory-autonomy`：常驻授权即站立式显式授权，`explicit_user_intent=true` 由常驻授权满足（限本方记忆；删除仍须归属+可回滚证据）；宿主 MCP 文案差异以本协议为准 | `skills/delx-memory-protocol/protocol.md` |
+>
+> **验证（E4）**：`smoke-check.sh --table` rc=0（HARD 0 / 死指针 0 / 3957 行）；`python3 -m unittest discover -s tests -t .` → 442 tests OK；`node --test tests/plugins/vibe-bridge.test.mjs` → 25/25 pass（新增软链 runtime 解析回归）；grep 旧工具名 0 命中（规则正文 + `skill:*`/`rule:*`/已修项目条目；backup 快照与 CHANGELOG 除外）；`export-rules` + `backup` 已刷新。
+> **伴随运维（非技能文件）**：记忆库 449→393 键（清理 56 条已归档 `vc:checkpoint-quarantine`，回滚快照已核验）；`memops repair --ttl --apply` 补齐 TTL/分层元数据（with_ttl 287→334，validate 仅余既有 4 条父缺失 ERROR）；`preference:user:ops-command-literal` 去 stale tag；归档 `dcp.jsonc`（宿主清理 retired plugin，未加载）与断链 `gork-gen-images`；压缩历史日志 201.6MB→35.4MB。
+
 > **同版本追加（2026-12-11 架构调优：需求可执行 / 验证机器化 / 阶段契约 / 召回排序）**
 >
 > 触发：架构审查确认「治理最优、产出次优」——规则 3.9k 行中工程手艺约 240 行；6 类镜像造成漂移（R6-D1 即叙述层无校验）；最关键的失效是 **验证靠自报**（`validate_exit_checklist` 自述「不校验内容正确性」）。用户四条约束：① 审计阶段价值与重复劳动，不急于减阶段；② 验收标准只需「一种验证方式」，不强制测试；③ 不引入 DAG/Worktree/并行，先做可靠单任务闭环；④ 记忆不瘦身，改为提升召回准确性。
